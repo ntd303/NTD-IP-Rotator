@@ -1,0 +1,37 @@
+# Python/build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+build/
+dist/
+
+# Runtime credentials, browser state and private diagnostics
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+*.log.*
+control_auth_cookie
+chrome-profile/
+leak-profiles/
+history.json
+state.json
+settings.json
+torrc
+network-results.json
+PROGRESS.md
+.superpowers/
+.ntd-install.json
+
+# Editor/desktop metadata
+.idea/
+.vscode/
+.DS_Store
+*~

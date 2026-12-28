@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ntd-ip-rotator"
+version = "1.0.0"
+description = "Lightweight GTK4/Libadwaita Tor IP rotator with isolated Chrome SOCKS5 integration"
+requires-python = ">=3.11"
+dependencies = [
+    "stem>=1.8.2",
+    "requests>=2.31",
+    "PySocks>=1.7.1",
+    "websocket-client>=1.6",
+    "Babel>=2.12",
+    "psutil>=5.9",
+]
+
+[project.scripts]
+ntd-ip-rotator = "ntd_ip_rotator.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["ntd_ip_rotator*"]
+
+[tool.setuptools.package-data]
+"ntd_ip_rotator.ui" = ["*.css"]
+"ntd_ip_rotator" = ["resources/icons/hicolor/scalable/apps/*.svg"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"

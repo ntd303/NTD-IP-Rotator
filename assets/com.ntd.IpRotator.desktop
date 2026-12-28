@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=NTD IP Rotator
+Comment=Manage user-mode Tor and an isolated Chrome proxy session
+Exec=@EXEC@
+TryExec=@TRYEXEC@
+Icon=com.ntd.IpRotator
+Terminal=false
+Categories=Network;Security;GTK;
+Keywords=Tor;IP;Privacy;Proxy;Chrome;
+StartupNotify=true
+StartupWMClass=com.ntd.IpRotator
