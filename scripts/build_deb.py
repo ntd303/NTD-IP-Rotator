@@ -22,6 +22,7 @@ DEPENDENCIES = (
     "gir1.2-gtk-4.0 (>= 4.12)", "gir1.2-adw-1 (>= 1.7)", "tor",
     "python3-stem", "python3-requests", "python3-socks", "python3-websocket",
     "python3-babel", "python3-psutil", "desktop-file-utils", "hicolor-icon-theme",
+    "chromium | google-chrome-stable",
 )
 
 
@@ -89,7 +90,6 @@ def build(output: Path) -> Path:
             "Maintainer: NTD IP Rotator contributors <noreply@users.noreply.github.com>\n"
             f"Installed-Size: {(size + 1023) // 1024}\n"
             f"Depends: {', '.join(DEPENDENCIES)}\n"
-            "Suggests: chromium | google-chrome-stable\n"
             "Homepage: https://github.com/ntd303/NTD-IP-Rotator\n"
             "Description: Native Tor exit rotator with isolated Chrome integration\n"
             " User-mode Tor, automatic and manual identity requests, verified exit\n"

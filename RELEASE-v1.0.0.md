@@ -23,7 +23,7 @@ sudo apt install ./ntd-ip-rotator_1.0.0_all.deb
 ntd-ip-rotator
 ```
 
-Install Google Chrome or Chromium separately to use the browser-launch feature.
+APT also ensures Chromium or an already-installed Google Chrome is available.
 The app never edits system Tor configuration or disables another Tor service.
 
 ## Known limits

@@ -18,8 +18,9 @@ ntd-ip-rotator
 
 The package contains the application, icon and GNOME launcher. It uses the
 distribution's dependencies rather than embedding machine-specific virtual
-environments or downloading code at launch. Google Chrome or Chromium is
-optional for the app itself and must be installed to use **Launch Chrome**.
+environments or downloading code at launch. Its browser dependency is satisfied
+by an installed Google Chrome or by Chromium; APT installs Chromium if neither
+is available.
 
 Remove the Debian package with `sudo apt remove ntd-ip-rotator`. It does not
 remove user settings/history or modify system Tor configuration. If a

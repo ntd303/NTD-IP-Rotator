@@ -37,6 +37,10 @@ def test_deb_declares_dependencies_and_contains_no_runtime_private_files(package
         "python3-requests", "python3-socks", "python3-websocket", "python3-babel", "python3-psutil",
     ):
         assert dependency in metadata
+    dependencies = subprocess.check_output(
+        ["dpkg-deb", "-f", str(package), "Depends"], text=True,
+    )
+    assert "chromium | google-chrome-stable" in dependencies
     raw = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(package)])
     with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
         names = archive.getnames()
