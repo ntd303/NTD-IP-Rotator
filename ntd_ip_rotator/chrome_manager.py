@@ -536,12 +536,15 @@ class ChromeManager:
         socks_host: str = PROXY_HOST,
         socks_port: int = PROXY_PORT,
         probe_timeout: float = 30.0,
+        vpn: Any | None = None,
     ) -> None:
         self.paths = paths
         self.browser = browser if browser is not None else detect_browser()
         self.socks_host = socks_host
         self.socks_port = socks_port
         self.probe_timeout = float(probe_timeout)
+        self.vpn = vpn
+        self._backend = "tor"
         self.profile_dir = paths.chrome_profile_dir
         self._process: subprocess.Popen[bytes] | None = None
         self._log_handle = None
@@ -554,6 +557,13 @@ class ChromeManager:
             os.chmod(self.profile_dir, 0o700)
         except OSError:
             pass
+
+    def set_backend(self, backend: str) -> None:
+        """Select which backend's browser isolation diagnostics describe."""
+        if backend not in ("tor", "vpn"):
+            raise ValueError("Backend must be 'tor' or 'vpn'.")
+        with self._lock:
+            self._backend = backend
 
     # --------------------------------------------------------------- processes
     def _matching_pids(self) -> list[int]:
@@ -615,13 +625,85 @@ class ChromeManager:
             "Close that browser window, then launch it again from the app."
         )
 
-    def launch(self, url: str | None = None) -> dict[str, Any]:
+    def _require_vpn(self) -> Any:
+        vpn = self.vpn
+        if vpn is None or not bool(getattr(vpn, "is_running", False)):
+            raise RuntimeError(
+                "RiseupVPN is not running. Start RiseupVPN protection before using Chrome."
+            )
+        return vpn
+
+    def _verified_vpn_browser_pid(self, pids: Sequence[int]) -> int:
+        """Require VPN runtime flags and the current worker network namespace."""
+        from .vpn_browser import verify_vpn_runtime_flags
+
+        vpn = self._require_vpn()
+        last_reason = ""
+        for pid in pids:
+            cmdline = _read_cmdline(pid)
+            if not cmdline or any(arg.startswith("--type=") for arg in cmdline):
+                continue
+            flags = verify_vpn_runtime_flags(cmdline, str(self.profile_dir))
+            missing = [name for name, ok in flags.items() if not ok]
+            if missing:
+                last_reason = "missing VPN isolation flags: " + ", ".join(missing)
+                continue
+            try:
+                in_netns = bool(vpn.process_in_current_netns(pid))
+            except Exception:
+                in_netns = False
+            if not in_netns:
+                last_reason = (
+                    "process is not inside the current RiseupVPN network namespace"
+                )
+                continue
+            return pid
+        detail = f" ({last_reason})" if last_reason else ""
+        raise RuntimeError(
+            "Cannot verify the running isolated Chrome in the RiseupVPN namespace"
+            f"{detail}. Close that browser window, then launch it again from the app."
+        )
+
+    def _launch_vpn_locked(self, url: str) -> dict[str, Any]:
+        from .vpn_browser import build_vpn_launch_args
+
+        vpn = self._require_vpn()
+        existing = self._matching_pids()
+        if existing:
+            pid = self._verified_vpn_browser_pid(existing)
+            LOG.info("Existing isolated Chrome RiseupVPN namespace and flags verified.")
+            return {"running": True, "reused": True, "pid": pid}
+
+        self.paths.ensure()
+        os.chmod(self.profile_dir, 0o700)
+        args = build_vpn_launch_args(self.browser.path, self.profile_dir, url)
+        env = self._browser_environment(self.profile_dir)
+        log_path = str(self.paths.chrome_log)
+        try:
+            response = vpn.launch_browser(args, env, log_path)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not launch {self.browser.name} through RiseupVPN: {exc}"
+            ) from exc
+        pid = response.get("pid") if isinstance(response, dict) else None
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise RuntimeError("RiseupVPN worker returned an invalid Chrome PID.")
+        LOG.info(
+            "%s is running (pid %s) inside the RiseupVPN namespace with VPN browser flags.",
+            self.browser.name,
+            pid,
+        )
+        return {"running": True, "reused": False, "pid": pid}
+
+    def launch(self, url: str | None = None, via_vpn: bool = False) -> dict[str, Any]:
         with self._lock:
             if not self.browser or not self.browser.available:
                 raise RuntimeError(
                     "Google Chrome or Chromium was not found. Install Chrome to use this feature."
                 )
             url = str(url or "https://check.torproject.org/")
+            if via_vpn:
+                return self._launch_vpn_locked(url)
             existing = self._matching_pids()
             if existing:
                 pid = self._verified_browser_pid(existing)
@@ -751,6 +833,12 @@ class ChromeManager:
         for proc, directory in probes:
             _terminate_process(proc)
             shutil.rmtree(directory, ignore_errors=True)
+        vpn = self.vpn
+        if vpn is not None:
+            try:
+                vpn.cancel_browser_probe()
+            except Exception as exc:
+                LOG.debug("Could not cancel VPN browser probe: %s", exc)
 
     def _check_probe_cancelled(self, proc: subprocess.Popen) -> None:
         if self._probe_cancel.is_set() or proc.poll() is not None:
@@ -960,9 +1048,73 @@ class ChromeManager:
                 except Exception:
                     pass
 
-    def run_leak_check(self, tor_exit_ip: str | None = None) -> LeakCheckResult:
+    def _run_vpn_leak_check(self, expected_exit_ip: str | None) -> LeakCheckResult:
+        self._require_vpn()
+        expected = str(expected_exit_ip or "").strip()
+        if not expected:
+            raise RuntimeError(
+                "The RiseupVPN leak check requires the current VPN tunnel exit IP."
+            )
+        self.paths.leak_profiles_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.paths.leak_profiles_dir, 0o700)
+        except OSError:
+            pass
+        probe_dir = Path(
+            tempfile.mkdtemp(
+                prefix="vpn-probe-", dir=str(self.paths.leak_profiles_dir)
+            )
+        )
+        try:
+            os.chmod(probe_dir, 0o700)
+        except OSError:
+            pass
+        try:
+            LOG.info(
+                "Starting controlled Chrome leak check inside the RiseupVPN namespace."
+            )
+            with self._probe_lock:
+                if self._probe_cancel.is_set():
+                    raise RuntimeError("Chrome leak check cancelled during shutdown.")
+            raw = self.vpn.run_browser_probe(
+                self.browser,
+                probe_dir,
+                expected,
+                timeout=max(5.0, self.probe_timeout),
+            )
+            if self._probe_cancel.is_set():
+                raise RuntimeError("Chrome leak check cancelled during shutdown.")
+            if isinstance(raw, LeakCheckResult):
+                result = raw
+            elif isinstance(raw, dict):
+                result = LeakCheckResult.from_dict(raw)
+            else:
+                result = None
+            if result is None:
+                raise RuntimeError(
+                    "RiseupVPN worker returned an invalid leak check result."
+                )
+            if result.is_tor is not False:
+                result.is_tor = False
+            LOG.info("VPN leak check finished: %s", result.summary)
+            return result
+        except Exception as exc:
+            LOG.error("VPN leak check failed: %s", exc)
+            raise RuntimeError(str(exc)) from exc
+        finally:
+            shutil.rmtree(probe_dir, ignore_errors=True)
+
+    def run_leak_check(
+        self,
+        tor_exit_ip: str | None = None,
+        via_vpn: bool = False,
+        expected_exit_ip: str | None = None,
+    ) -> LeakCheckResult:
         if not self.browser or not self.browser.available:
             raise RuntimeError("Google Chrome or Chromium is not available for the leak check.")
+        if via_vpn:
+            expected = expected_exit_ip if expected_exit_ip is not None else tor_exit_ip
+            return self._run_vpn_leak_check(expected)
         self.paths.leak_profiles_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         probe_dir = Path(
             tempfile.mkdtemp(prefix="probe-", dir=str(self.paths.leak_profiles_dir))
@@ -1049,12 +1201,26 @@ class ChromeManager:
         pids = self._matching_pids()
         running = bool(pids)
         isolation_status = "info"
-        isolation_detail = "Isolated Chrome is not running"
+        via_vpn = self._backend == "vpn"
+        if via_vpn:
+            isolation_detail = (
+                "Isolated Chrome is not running; RiseupVPN launches it inside the VPN namespace"
+            )
+        else:
+            isolation_detail = "Isolated Chrome is not running"
         if running:
             try:
-                self._verified_browser_pid(pids)
+                if via_vpn:
+                    self._verified_vpn_browser_pid(pids)
+                    isolation_detail = (
+                        "Running browser's RiseupVPN namespace and isolation flags verified"
+                    )
+                else:
+                    self._verified_browser_pid(pids)
+                    isolation_detail = (
+                        "Running browser's Tor SOCKS5 and isolation flags verified"
+                    )
                 isolation_status = "ok"
-                isolation_detail = "Running browser's Tor SOCKS5 and isolation flags verified"
             except RuntimeError as exc:
                 isolation_status = "warn"
                 isolation_detail = str(exc)

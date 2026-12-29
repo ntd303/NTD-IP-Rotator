@@ -917,9 +917,23 @@ class VpnManager:
         return VpnHealth(True, True, detail)
 
     def status(self) -> dict[str, Any]:
-        with self._lock:
+        # Snapshots run on the UI thread, sometimes under the engine lock.
+        # Never wait on a lifecycle operation that can call back into the engine.
+        acquired = self._lock.acquire(blocking=False)
+        try:
+            if not acquired:
+                return {
+                    "provider": self.provider_name,
+                    "running": False,
+                    "gateway": "",
+                    "location": "",
+                    "configured": self._bundle is not None,
+                }
             running = self.is_running
             gateway = self._gateway if running else None
+        finally:
+            if acquired:
+                self._lock.release()
         bundle = load_provider_bundle(self.paths)
         return {
             "provider": self.provider_name,

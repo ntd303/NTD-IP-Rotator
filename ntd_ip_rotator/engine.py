@@ -19,9 +19,11 @@ from .settings import (
     HistoryStore,
     PersistentStateStore,
     SettingsStore,
+    validate_backend,
     validate_interval,
 )
 from .tor_manager import BootstrapStatus, TorCancelled, TorError, TorHealth, TorManager
+from .vpn_manager import VpnExitChecker, VpnHealth, VpnManager
 
 LOG = logging.getLogger("ntd.engine")
 
@@ -45,6 +47,8 @@ class RotatorEngine:
         ipex: Any | None = None,
         chrome: Any | None = None,
         *,
+        vpn: Any | None = None,
+        vpn_ipex: Any | None = None,
         start_scheduler: bool = True,
         clock: Callable[[], float] = time.time,
         sleep_func: Callable[[float], Any] = time.sleep,
@@ -63,12 +67,19 @@ class RotatorEngine:
             socks_host=getattr(self.tor, "socks_host", "127.0.0.1"),
             socks_port=getattr(self.tor, "socks_port", 9050),
         )
-        self.chrome = chrome if chrome is not None else ChromeManager(self.paths)
+        self.vpn = vpn if vpn is not None else VpnManager(self.paths, tor=self.tor)
+        self.vpn_ipex = (
+            vpn_ipex if vpn_ipex is not None else VpnExitChecker(self.vpn)
+        )
+        self.chrome = (
+            chrome if chrome is not None else ChromeManager(self.paths, vpn=self.vpn)
+        )
 
         self._settings_store = SettingsStore(self.paths.settings_file)
         self._history_store = HistoryStore(self.paths.history_file)
         self._state_store = PersistentStateStore(self.paths.state_file)
         self.settings: AppSettings = self._settings_store.load()
+        self._sync_chrome_backend()
 
         persisted = self._state_store.load()
         self._history: list[HistoryEntry] = self._history_store.load()
@@ -127,6 +138,37 @@ class RotatorEngine:
             )
             self._scheduler_thread.start()
 
+    def _sync_chrome_backend(self) -> None:
+        setter = getattr(self.chrome, "set_backend", None)
+        if setter is None:
+            return
+        try:
+            setter(self.settings.backend)
+        except Exception as exc:
+            LOG.warning("Could not update Chrome backend context: %s", exc)
+
+    def _vpn_status(self) -> dict[str, Any]:
+        try:
+            raw = self.vpn.status()
+        except Exception as exc:
+            LOG.debug("Could not read VPN status: %s", exc)
+            raw = None
+        if isinstance(raw, dict):
+            return {
+                "provider": str(raw.get("provider") or "RiseupVPN"),
+                "running": bool(raw.get("running", False)),
+                "gateway": str(raw.get("gateway") or ""),
+                "location": str(raw.get("location") or ""),
+                "configured": bool(raw.get("configured", False)),
+            }
+        return {
+            "provider": "RiseupVPN",
+            "running": False,
+            "gateway": "",
+            "location": "",
+            "configured": False,
+        }
+
     # ------------------------------------------------------------------ events
     def add_listener(self, listener: Callable[[str, Any], None]) -> None:
         with self._lock:
@@ -172,14 +214,17 @@ class RotatorEngine:
             except Exception:
                 tor_running = False
             now = self._clock()
+            backend = self.settings.backend
             cooldown_remaining = 0.0
-            if self._last_identity_at is not None:
+            if backend != "vpn" and self._last_identity_at is not None:
                 cooldown_remaining = max(
                     0.0, self.cooldown_seconds - max(0.0, now - self._last_identity_at)
                 )
             return {
                 "state": self._state,
                 "error": self._error,
+                "backend": backend,
+                "vpn": self._vpn_status(),
                 "bootstrap": dict(self._bootstrap) if self._bootstrap else None,
                 "current": self._current,
                 "previous": self._previous,
@@ -249,11 +294,63 @@ class RotatorEngine:
             self._history = [entry, *self._history][: self._history_store.max_entries]
 
     # --------------------------------------------------------------- lifecycle
+    def set_backend(self, value: str) -> str:
+        """Persist an explicit backend choice only while protection is stopped."""
+        backend = validate_backend(value)
+        refusal = (
+            "Stop protection before changing the network backend; "
+            "the backend can only be changed while protection is stopped."
+        )
+        with self._lock:
+            if self._state not in ("stopped", "error"):
+                raise RuntimeError(refusal)
+        with self._op_lock:
+            with self._lock:
+                if self._state not in ("stopped", "error"):
+                    raise RuntimeError(refusal)
+                was_error = self._state == "error"
+                if was_error:
+                    self._state = "stopping"
+            if was_error:
+                try:
+                    self.tor.stop()
+                except Exception as exc:
+                    LOG.warning("Could not stop Tor while switching backend: %s", exc)
+                try:
+                    self.vpn.stop()
+                except Exception as exc:
+                    LOG.warning("Could not stop RiseupVPN while switching backend: %s", exc)
+            with self._lock:
+                self.settings.backend = backend
+                try:
+                    self._settings_store.save(self.settings)
+                except Exception as exc:
+                    LOG.warning("Could not persist network backend: %s", exc)
+                self._current = None
+                self._error = None
+                self._leak_check = None
+                self._diagnostics = None
+                self._bootstrap = None
+                self._next_rotation_at = None
+                self._rotation_inflight = False
+                self._unhealthy_checks = 0
+                self._last_identity_at = None
+                self._state = "stopped"
+                self._save_state_locked()
+        self._sync_chrome_backend()
+        LOG.info(
+            "Network backend set to %s.",
+            "RiseupVPN" if backend == "vpn" else "Tor",
+        )
+        self._emit_update()
+        return backend
+
     def start(self) -> bool:
         with self._lock:
             if self._shutdown or self._state not in ("stopped", "error"):
                 return False
             stop_first = self._state == "error"
+            backend = self.settings.backend
             cancel = threading.Event()
             self._cancel_event = cancel
             self._state = "starting"
@@ -262,7 +359,12 @@ class RotatorEngine:
             self._rotation_inflight = False
             self._unhealthy_checks = 0
             self._bootstrap = {
-                "progress": 0, "tag": "starting", "summary": "Starting Tor", "done": False,
+                "progress": 0,
+                "tag": "starting",
+                "summary": (
+                    "Starting RiseupVPN" if backend == "vpn" else "Starting Tor"
+                ),
+                "done": False,
             }
         LOG.info("Starting protection.")
         self._emit_update()
@@ -281,6 +383,7 @@ class RotatorEngine:
                 old_cancel.set()
             cancel = threading.Event()
             self._cancel_event = cancel
+            backend = self.settings.backend
             self._state = "starting"
             self._error = None
             self._current = None
@@ -288,9 +391,17 @@ class RotatorEngine:
             self._rotation_inflight = False
             self._unhealthy_checks = 0
             self._bootstrap = {
-                "progress": 0, "tag": "starting", "summary": "Restarting Tor", "done": False,
+                "progress": 0,
+                "tag": "starting",
+                "summary": (
+                    "Restarting RiseupVPN" if backend == "vpn" else "Restarting Tor"
+                ),
+                "done": False,
             }
-        LOG.info("Restarting Tor connection.")
+        LOG.info(
+            "Restarting %s connection.",
+            "RiseupVPN" if backend == "vpn" else "Tor",
+        )
         self._emit_update()
         threading.Thread(
             target=self._start_worker, args=(cancel, True),
@@ -323,14 +434,17 @@ class RotatorEngine:
         self._sleep_func(seconds)
         return not (cancel.is_set() or self._shutdown)
 
-    def _fetch_with_retries(self, cancel: threading.Event) -> IpInfo:
+    def _fetch_with_retries(
+        self, cancel: threading.Event, checker: Any | None = None
+    ) -> IpInfo:
         attempts = self.fetch_error_retries + 1
+        source = self.ip_checker if checker is None else checker
         last_exc: Exception | None = None
         for index in range(attempts):
             if cancel.is_set() or self._shutdown:
                 raise _OpCancelled()
             try:
-                return self.ip_checker.fetch()
+                return source.fetch()
             except Exception as exc:
                 last_exc = exc
                 LOG.warning(
@@ -348,12 +462,18 @@ class RotatorEngine:
         raise IpCheckError("Exit IP verification failed.")
 
     def _set_error_state(self, message: str, *, toast: str | None = None,
-                         toast_kind: str = "error", stop_tor: bool = True) -> None:
+                         toast_kind: str = "error", stop_tor: bool = True,
+                         stop_vpn: bool = False) -> None:
         if stop_tor:
             try:
                 self.tor.stop()
             except Exception as exc:
                 LOG.warning("Error stopping Tor after failure: %s", exc)
+        if stop_vpn:
+            try:
+                self.vpn.stop()
+            except Exception as exc:
+                LOG.warning("Error stopping RiseupVPN after failure: %s", exc)
         with self._lock:
             if self._state == "stopping" or self._shutdown:
                 return
@@ -364,14 +484,114 @@ class RotatorEngine:
             self._rotation_inflight = False
             self._bootstrap = None
             self._save_state_locked()
-        LOG.error("%s", message)
-        if toast:
-            self._toast(toast, toast_kind)
+            LOG.error("%s", message)
+            if toast:
+                self._toast(toast, toast_kind)
+        self._emit_update()
+
+    def _start_worker_vpn_locked(
+        self, cancel: threading.Event, stop_first: bool
+    ) -> None:
+        """Start the VPN backend while ``_op_lock`` is held; never use Tor."""
+        try:
+            if stop_first:
+                self.vpn.stop()
+            if cancel.is_set() or self._shutdown:
+                return
+            self.vpn.start(
+                progress_cb=self._on_bootstrap,
+                cancel_event=cancel,
+                timeout=90.0,
+            )
+            if cancel.is_set() or self._shutdown:
+                self.vpn.stop()
+                return
+            info = self._fetch_with_retries(cancel, self.vpn_ipex)
+            if cancel.is_set() or self._shutdown:
+                self.vpn.stop()
+                return
+        except _OpCancelled:
+            try:
+                self.vpn.stop()
+            except Exception:
+                pass
+            return
+        except Exception as exc:
+            try:
+                self.vpn.stop()
+            except Exception:
+                pass
+            if cancel.is_set() or self._shutdown:
+                return
+            detail = str(exc) or "Could not connect through RiseupVPN."
+            message = f"RiseupVPN connection failed: {detail}"
+            self._set_error_state(
+                message, toast=message, stop_tor=False
+            )
+            return
+
+        cancelled = False
+        with self._lock:
+            if cancel.is_set() or self._state == "stopping" or self._shutdown:
+                cancelled = True
+            else:
+                now = self._clock()
+                self._current = info
+                self._last_known = info
+                self._state = "connected"
+                self._error = None
+                self._bootstrap = {
+                    "progress": 100,
+                    "tag": "done",
+                    "summary": "Connected through RiseupVPN",
+                    "done": True,
+                }
+                self._next_rotation_at = now + float(self.settings.interval_seconds)
+                self._last_health_check = now
+                self._unhealthy_checks = 0
+                self._rotation_inflight = False
+                entry = HistoryEntry(
+                    timestamp=now,
+                    ip=info.ip,
+                    previous_ip="",
+                    changed=False,
+                    trigger="initial",
+                    identity_requested=False,
+                    is_tor=info.is_tor,
+                    country_code=info.country_code,
+                    country=info.country,
+                    city=info.city,
+                    region=info.region,
+                    backend="vpn",
+                )
+                self._append_history(entry)
+                self._save_state_locked()
+                LOG.info(
+                    "Protection active. RiseupVPN exit IP %s (%s).",
+                    info.ip,
+                    info.location_label,
+                )
+                self._toast(
+                    "Connected through RiseupVPN. "
+                    f"Exit IP {info.ip} · {info.location_label}.",
+                    "success",
+                )
+        if cancelled:
+            try:
+                self.vpn.stop()
+            except Exception:
+                pass
+            return
         self._emit_update()
 
     def _start_worker(self, cancel: threading.Event, stop_first: bool) -> None:
         with self._op_lock:
             if cancel.is_set() or self._shutdown:
+                return
+            with self._lock:
+                backend = self.settings.backend
+            if backend == "vpn":
+                self._start_worker_vpn_locked(cancel, stop_first)
                 return
             try:
                 if stop_first:
@@ -448,6 +668,7 @@ class RotatorEngine:
                         country=info.country,
                         city=info.city,
                         region=info.region,
+                        backend="tor",
                     )
                     self._append_history(entry)
                     self._save_state_locked()
@@ -486,18 +707,28 @@ class RotatorEngine:
         ).start()
         return True
 
+    def _stop_active_backend(self, *, report: bool = False) -> None:
+        with self._lock:
+            backend = self.settings.backend
+        if backend == "vpn":
+            try:
+                self.vpn.stop()
+            except Exception as exc:
+                if report:
+                    LOG.warning("RiseupVPN stop reported: %s", exc)
+        else:
+            try:
+                self.tor.stop()
+            except Exception as exc:
+                if report:
+                    LOG.warning("Tor stop reported: %s", exc)
+
     def _stop_worker(self) -> None:
-        try:
-            self.tor.stop()
-        except Exception as exc:
-            LOG.warning("Tor stop reported: %s", exc)
+        self._stop_active_backend(report=True)
         acquired = self._op_lock.acquire(timeout=6.0)
         try:
             if self._state in ("stopping", "error"):
-                try:
-                    self.tor.stop()
-                except Exception:
-                    pass
+                self._stop_active_backend()
             with self._lock:
                 self._current = None
                 self._next_rotation_at = None
@@ -517,6 +748,7 @@ class RotatorEngine:
         if trigger not in ("manual", "auto"):
             trigger = "manual"
         cooldown_wait: float | None = None
+        should_return = False
         with self._lock:
             if self._state != "connected" or self._current is None or self._rotation_inflight:
                 if self._state not in ("starting", "rotating", "stopping"):
@@ -527,24 +759,22 @@ class RotatorEngine:
                         )
                 return False
             now = self._clock()
-            if self._last_identity_at is not None:
+            backend = self.settings.backend
+            if backend != "vpn" and self._last_identity_at is not None:
                 elapsed = now - self._last_identity_at
                 if elapsed < self.cooldown_seconds:
                     remaining = self.cooldown_seconds - elapsed
                     if trigger == "auto":
                         self._next_rotation_at = now + remaining
                         cooldown_wait = remaining
+                        should_return = True
                     else:
                         self._toast(
                             f"NEWNYM rate limit: wait {math.ceil(remaining)}s before changing identity again.",
                             "warning",
                         )
-                    cooldown_wait = remaining if trigger == "auto" else None
-                    should_return = True
-                else:
-                    should_return = False
-            else:
-                should_return = False
+                        should_return = True
+                        cooldown_wait = None
             if not should_return:
                 cancel = threading.Event()
                 self._cancel_event = cancel
@@ -587,9 +817,170 @@ class RotatorEngine:
             raise IpCheckError("No exit IP verification result.")
         return last_info, False
 
+    def _rotation_worker_vpn_locked(
+        self, trigger: str, cancel: threading.Event
+    ) -> None:
+        """Switch RiseupVPN gateways and verify a different exit; no Tor fallback."""
+        with self._lock:
+            old_info = self._current
+            if old_info is None:
+                message = "RiseupVPN rotation failed: no current exit IP is available."
+                self._set_error_state(
+                    message, toast=message, stop_tor=False, stop_vpn=True
+                )
+                return
+            old_ip = old_info.ip
+
+        delays = self.unchanged_retry_delays
+        attempts = len(delays) + 1
+        info: IpInfo | None = None
+        changed = False
+        for index in range(attempts):
+            if cancel.is_set() or self._shutdown:
+                return
+            if index > 0:
+                if self._state == "stopping":
+                    return
+            try:
+                self.vpn.switch_gateway()
+            except Exception as exc:
+                if cancel.is_set() or self._shutdown:
+                    return
+                message = f"RiseupVPN gateway switch failed: {exc}"
+                self._set_error_state(
+                    message, toast=message, stop_tor=False, stop_vpn=True
+                )
+                return
+
+            with self._lock:
+                if cancel.is_set() or self._state == "stopping" or self._shutdown:
+                    return
+                self._identity_requests += 1
+                self._save_state_locked()
+            LOG.info(
+                "RiseupVPN gateway switched (identity request #%s).",
+                self._identity_requests,
+            )
+            self._emit_update()
+
+            try:
+                current_info = self._fetch_with_retries(cancel, self.vpn_ipex)
+            except _OpCancelled:
+                return
+            except Exception as exc:
+                if cancel.is_set() or self._shutdown:
+                    return
+                message = f"RiseupVPN rotation failed: {exc}"
+                self._set_error_state(
+                    message, toast=message, stop_tor=False, stop_vpn=True
+                )
+                return
+
+            info = current_info
+            if info.ip != old_ip:
+                changed = True
+                break
+            changed = False
+            if index < attempts - 1:
+                delay = delays[index] if index < len(delays) else 0.0
+                if delay > 0 and not self._sleep(delay, cancel):
+                    return
+            if cancel.is_set() or self._state == "stopping" or self._shutdown:
+                return
+
+        if info is None:
+            message = "RiseupVPN rotation failed: no exit IP verification result."
+            self._set_error_state(
+                message, toast=message, stop_tor=False, stop_vpn=True
+            )
+            return
+
+        cancelled = False
+        with self._lock:
+            if cancel.is_set() or self._state == "stopping" or self._shutdown:
+                cancelled = True
+            else:
+                now = self._clock()
+                self._current = info
+                self._last_known = info
+                self._previous = old_info
+                if changed:
+                    self._successful_changes += 1
+                self._last_rotation_at = now
+                self._next_rotation_at = now + float(self.settings.interval_seconds)
+                entry = HistoryEntry(
+                    timestamp=now,
+                    ip=info.ip,
+                    previous_ip=old_ip,
+                    changed=changed,
+                    trigger=trigger,
+                    identity_requested=True,
+                    is_tor=info.is_tor,
+                    country_code=info.country_code,
+                    country=info.country,
+                    city=info.city,
+                    region=info.region,
+                    backend="vpn",
+                )
+                self._append_history(entry)
+                self._state = "connected"
+                self._error = None
+                self._rotation_inflight = False
+                self._last_health_check = now
+                self._unhealthy_checks = 0
+                self._save_state_locked()
+                chrome_running = False
+                try:
+                    chrome_running = bool(self.chrome.is_running())
+                except Exception:
+                    chrome_running = False
+                if changed:
+                    LOG.info(
+                        "RiseupVPN exit IP changed: %s -> %s (%s).",
+                        old_ip,
+                        info.ip,
+                        info.location_label,
+                    )
+                    self._toast(
+                        "Exit IP changed through RiseupVPN to "
+                        f"{info.ip} · {info.location_label}.",
+                        "success",
+                    )
+                    self._notify(
+                        "RiseupVPN exit IP changed",
+                        f"{info.ip} — {info.location_label}",
+                    )
+                    if chrome_running:
+                        self._toast(
+                            "Chrome may keep old connections on the previous "
+                            "RiseupVPN gateway. Reload the tab or open a new tab "
+                            "to use the new exit.",
+                            "warning",
+                        )
+                else:
+                    LOG.warning(
+                        "RiseupVPN exit IP unchanged after gateway switches (%s); "
+                        "provider gateways may share an exit.",
+                        info.ip,
+                    )
+                    self._toast(
+                        "Exit IP unchanged after switching RiseupVPN gateway "
+                        f"({info.ip}). Provider gateways may share an exit; "
+                        "wait before trying again.",
+                        "warning",
+                    )
+        if cancelled:
+            return
+        self._emit_update()
+
     def _rotation_worker(self, trigger: str, cancel: threading.Event) -> None:
         with self._op_lock:
             if cancel.is_set() or self._shutdown:
+                return
+            with self._lock:
+                backend = self.settings.backend
+            if backend == "vpn":
+                self._rotation_worker_vpn_locked(trigger, cancel)
                 return
             with self._lock:
                 old_info = self._current
@@ -765,6 +1156,7 @@ class RotatorEngine:
     # ------------------------------------------------------------------ Chrome
     def launch_chrome(self) -> bool:
         with self._lock:
+            backend = self.settings.backend
             if self._shutdown or self._state != "connected" or self._current is None:
                 allowed = False
                 busy = False
@@ -776,10 +1168,16 @@ class RotatorEngine:
                 allowed = True
                 busy = False
                 url = self.settings.launch_url
-                tor_ip = self._current.ip
+                exit_ip = self._current.ip
         if not allowed:
             if busy:
                 self._toast("Chrome is already being launched.", "info")
+            elif backend == "vpn":
+                self._toast(
+                    "Start RiseupVPN protection before launching Chrome. "
+                    "The browser must never connect outside the RiseupVPN tunnel.",
+                    "warning",
+                )
             else:
                 self._toast(
                     "Start protection before launching Chrome. "
@@ -789,22 +1187,39 @@ class RotatorEngine:
             return False
         self._emit_update()
         threading.Thread(
-            target=self._launch_chrome_worker, args=(url, tor_ip),
+            target=self._launch_chrome_worker, args=(url, exit_ip, backend),
             name="ntd-chrome-launch", daemon=True,
         ).start()
         return True
 
-    def _launch_chrome_worker(self, url: str, tor_ip: str) -> None:
+    def _launch_chrome_worker(
+        self, url: str, exit_ip: str, backend: str = "tor"
+    ) -> None:
         try:
-            result = self.chrome.launch(url)
+            if backend == "vpn":
+                result = self.chrome.launch(url, via_vpn=True)
+            else:
+                result = self.chrome.launch(url)
             name = str(self._chrome_status.get("name") or "Google Chrome")
             reused = bool(result.get("reused")) if isinstance(result, dict) else False
-            if reused:
+            if backend == "vpn":
+                if reused:
+                    message = (
+                        f"{name} is already open in the isolated RiseupVPN "
+                        "browser profile."
+                    )
+                else:
+                    message = (
+                        f"{name} launched in an isolated profile through RiseupVPN "
+                        f"({exit_ip}). Do not open your normal Chrome profile for "
+                        "this session."
+                    )
+            elif reused:
                 message = f"{name} is already open in the isolated Tor profile."
             else:
                 message = (
                     f"{name} launched in an isolated profile through Tor "
-                    f"({tor_ip}). Do not open your normal Chrome profile for this session."
+                    f"({exit_ip}). Do not open your normal Chrome profile for this session."
                 )
             LOG.info(message)
             self._toast(message, "success")
@@ -824,6 +1239,7 @@ class RotatorEngine:
 
     def run_leak_check(self) -> bool:
         with self._lock:
+            backend = self.settings.backend
             if self._shutdown or self._state != "connected" or self._current is None:
                 allowed = False
                 busy = False
@@ -834,17 +1250,23 @@ class RotatorEngine:
                 allowed = True
                 busy = False
                 self._leak_check_running = True
-                tor_ip = self._current.ip
+                exit_ip = self._current.ip
         if not allowed:
             if not busy:
-                self._toast(
-                    "Start protection before running a leak check.",
-                    "warning",
-                )
+                if backend == "vpn":
+                    self._toast(
+                        "Start RiseupVPN protection before running a leak check.",
+                        "warning",
+                    )
+                else:
+                    self._toast(
+                        "Start protection before running a leak check.",
+                        "warning",
+                    )
             return False
         self._emit_update()
         thread = threading.Thread(
-            target=self._leak_check_worker, args=(tor_ip,),
+            target=self._leak_check_worker, args=(exit_ip, backend),
             name="ntd-leak-check", daemon=True,
         )
         with self._lock:
@@ -855,12 +1277,17 @@ class RotatorEngine:
             thread.start()
         return True
 
-    def _leak_check_worker(self, tor_ip: str) -> None:
+    def _leak_check_worker(self, exit_ip: str, backend: str = "tor") -> None:
         try:
             with self._lock:
                 if self._shutdown:
                     return
-            result = self.chrome.run_leak_check(tor_exit_ip=tor_ip)
+            if backend == "vpn":
+                result = self.chrome.run_leak_check(
+                    tor_exit_ip=None, via_vpn=True, expected_exit_ip=exit_ip
+                )
+            else:
+                result = self.chrome.run_leak_check(tor_exit_ip=exit_ip)
             data = result.to_dict() if hasattr(result, "to_dict") else dict(result)
             with self._lock:
                 if self._shutdown:
@@ -869,15 +1296,27 @@ class RotatorEngine:
                 self._save_state_locked()
             if data.get("passed"):
                 LOG.info("Leak check passed: %s", data.get("summary", ""))
-                if data.get("exit_matches_tor") is False:
+                if backend == "vpn":
+                    if data.get("exit_matches_tor") is False:
+                        message = (
+                            "Leak check passed: Chrome is on a different verified "
+                            "RiseupVPN exit "
+                            f"({data.get('chrome_ip')}) than the app ({exit_ip})."
+                        )
+                    else:
+                        message = (
+                            "Leak check passed: Chrome exit matches RiseupVPN "
+                            f"({data.get('chrome_ip') or exit_ip})."
+                        )
+                elif data.get("exit_matches_tor") is False:
                     message = (
                         "Leak check passed: Chrome is on a different verified Tor exit "
-                        f"({data.get('chrome_ip')}) than the app ({tor_ip})."
+                        f"({data.get('chrome_ip')}) than the app ({exit_ip})."
                     )
                 else:
                     message = (
                         "Leak check passed: Chrome exit matches Tor "
-                        f"({data.get('chrome_ip') or tor_ip})."
+                        f"({data.get('chrome_ip') or exit_ip})."
                     )
                 self._toast(message, "success")
             else:
@@ -909,7 +1348,14 @@ class RotatorEngine:
     def _diagnostics_worker(self) -> None:
         checks: list[DiagnosticCheck] = []
         try:
-            for source in (self.tor, self.chrome):
+            with self._lock:
+                backend = self.settings.backend
+            sources = (
+                (self.vpn, self.chrome)
+                if backend == "vpn"
+                else (self.tor, self.chrome)
+            )
+            for source in sources:
                 try:
                     checks.extend(source.build_diagnostics())
                 except Exception as exc:
@@ -924,13 +1370,22 @@ class RotatorEngine:
                 interval = self.settings.interval_seconds
                 prev = self._previous
             if current is not None:
-                checks.append(
-                    DiagnosticCheck(
-                        "Exit IP",
-                        "ok" if current.is_tor is not False else "warn",
+                if backend == "vpn":
+                    exit_status = "ok" if current.is_tor is False else "warn"
+                    exit_detail = (
                         f"{current.ip} — {current.location_label} "
-                        f"(Tor verified: {current.is_tor}, source: {current.source or 'unknown'})",
+                        "(RiseupVPN tunnel exit; source: "
+                        f"{current.source or 'unknown'})"
                     )
+                else:
+                    exit_status = "ok" if current.is_tor is not False else "warn"
+                    exit_detail = (
+                        f"{current.ip} — {current.location_label} "
+                        f"(Tor verified: {current.is_tor}, "
+                        f"source: {current.source or 'unknown'})"
+                    )
+                checks.append(
+                    DiagnosticCheck("Exit IP", exit_status, exit_detail)
                 )
             else:
                 checks.append(
@@ -944,21 +1399,38 @@ class RotatorEngine:
                 control_status = "info"
             else:
                 control_status = "error" if state == "error" else "info"
+            if backend == "vpn":
+                control_detail = (
+                    f"Application state: {state}; RiseupVPN isolated namespace worker"
+                    + (f"; error: {error}" if error else "")
+                )
+                counters_detail = (
+                    f"{identity} RiseupVPN gateway switches accepted; "
+                    f"{changes} verified IP changes; interval {interval}s"
+                    + (f"; previous IP {prev.ip}" if prev else "")
+                )
+            else:
+                control_detail = (
+                    f"Application state: {state}; control port 127.0.0.1:9051"
+                    + (f"; error: {error}" if error else "")
+                )
+                counters_detail = (
+                    f"{identity} identity requests accepted; "
+                    f"{changes} verified IP changes; interval {interval}s"
+                    + (f"; previous IP {prev.ip}" if prev else "")
+                )
             checks.append(
                 DiagnosticCheck(
                     "Control connection",
                     control_status,
-                    f"Application state: {state}; control port 127.0.0.1:9051"
-                    + (f"; error: {error}" if error else ""),
+                    control_detail,
                 )
             )
             checks.append(
                 DiagnosticCheck(
                     "Rotation counters",
                     "info",
-                    f"{identity} identity requests accepted; {changes} verified IP changes; "
-                    f"interval {interval}s"
-                    + (f"; previous IP {prev.ip}" if prev else ""),
+                    counters_detail,
                 )
             )
             if leak:
@@ -979,7 +1451,10 @@ class RotatorEngine:
                 )
             generated_at = self._clock()
             report = build_diagnostics_report(
-                checks, generated_at=generated_at, app_version=__version__
+                checks,
+                generated_at=generated_at,
+                app_version=__version__,
+                backend=backend,
             )
             diagnostics = {
                 "checks": [c.to_dict() for c in checks],
@@ -1006,7 +1481,58 @@ class RotatorEngine:
             return True
         return (now - self._last_health_check) >= self.health_interval
 
+    def _perform_vpn_health_check(self) -> None:
+        with self._lock:
+            if self._state != "connected" or self._shutdown:
+                return
+            generation = self._cancel_event
+        try:
+            health = self.vpn.health()
+        except Exception as exc:
+            health = VpnHealth(False, False, f"Health check failed: {exc}")
+        failed_message: str | None = None
+        with self._op_lock:
+            with self._lock:
+                if (
+                    self._state != "connected"
+                    or self._shutdown
+                    or generation is not self._cancel_event
+                ):
+                    return
+                self._last_health_check = self._clock()
+                if bool(getattr(health, "healthy", False)):
+                    self._unhealthy_checks = 0
+                    return
+                detail = (
+                    getattr(health, "detail", "")
+                    or "RiseupVPN tunnel is not established"
+                )
+                failed_message = f"RiseupVPN connection lost: {detail}"
+                self._state = "error"
+                self._error = failed_message
+                self._current = None
+                self._next_rotation_at = None
+                self._rotation_inflight = False
+                self._bootstrap = None
+                self._unhealthy_checks = 0
+                self._save_state_locked()
+            try:
+                self.vpn.stop()
+            except Exception as exc:
+                LOG.warning("Could not stop RiseupVPN after health failure: %s", exc)
+        LOG.error("%s", failed_message or "RiseupVPN health failure")
+        if failed_message:
+            self._toast(failed_message, "error")
+        self._emit_update()
+
     def _perform_health_check(self) -> None:
+        with self._lock:
+            if self._state != "connected" or self._shutdown:
+                return
+            backend = self.settings.backend
+        if backend == "vpn":
+            self._perform_vpn_health_check()
+            return
         with self._lock:
             if self._state != "connected" or self._shutdown:
                 return
@@ -1090,7 +1616,7 @@ class RotatorEngine:
 
     # ------------------------------------------------------------------ cleanup
     def shutdown(self) -> None:
-        """Stop timers and Tor. Safe to call from the UI on application exit."""
+        """Stop timers, Tor and RiseupVPN. Safe to call from the UI on exit."""
         with self._lock:
             if self._shutdown:
                 return
@@ -1107,6 +1633,10 @@ class RotatorEngine:
                 self._cancel_event.set()
         except Exception:
             pass
+        try:
+            self.vpn.stop()
+        except Exception as exc:
+            LOG.warning("RiseupVPN stop during shutdown failed: %s", exc)
         try:
             self.tor.stop()
         except Exception as exc:

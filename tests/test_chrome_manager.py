@@ -10,6 +10,7 @@ import pytest
 from ntd_ip_rotator.chrome_manager import (
     BrowserInfo,
     ChromeManager,
+    LeakCheckResult,
     build_launch_args,
     detect_browser,
     evaluate_leak_check,
@@ -20,6 +21,10 @@ from ntd_ip_rotator.chrome_manager import (
     verify_runtime_flags,
 )
 from ntd_ip_rotator.paths import AppPaths
+from ntd_ip_rotator.vpn_browser import (
+    build_vpn_launch_args,
+    verify_vpn_runtime_flags,
+)
 
 
 def test_launch_args_lock_chrome_to_the_tor_socks_proxy(tmp_path):
@@ -435,3 +440,261 @@ def test_shutdown_cancels_only_temporary_browser_and_removes_profile(tmp_path, m
             if proc.poll() is None:
                 proc.terminate()
         thread.join(5)
+
+
+class _FakeVpnController:
+    def __init__(self, running=True):
+        self.is_running = bool(running)
+        self.launch_calls = []
+        self.probe_calls = []
+        self.cancel_calls = 0
+        self.launch_error = None
+        self.probe_error = None
+        self.netns_pids = set()
+        self.launch_response = {"ok": True, "pid": 7777, "running": True}
+        self.probe_result = {
+            "timestamp": 0.0,
+            "passed": True,
+            "summary": "No leaks detected",
+            "chrome_ip": "51.159.197.108",
+            "is_tor": False,
+            "exit_matches_tor": True,
+            "webrtc_candidates": ["candidate:1 1 udp 1 9f1c.local 1 typ host"],
+            "webrtc_leaks": [],
+            "dns_policy_ok": True,
+            "runtime_flags_ok": True,
+            "udp53_sockets": 0,
+            "notes": [
+                "Probe used a temporary headless Chrome profile launched through a "
+                "nested user namespace inside the VPN network namespace."
+            ],
+            "measurements_complete": True,
+        }
+
+    def launch_browser(self, args, env, log_path):
+        self.launch_calls.append((list(args), dict(env), str(log_path)))
+        if self.launch_error is not None:
+            raise RuntimeError(self.launch_error)
+        return dict(self.launch_response)
+
+    def run_browser_probe(self, browser, profile_dir, expected_exit_ip, timeout=45.0):
+        self.probe_calls.append(
+            {
+                "browser": browser,
+                "profile_dir": Path(profile_dir),
+                "expected_exit_ip": expected_exit_ip,
+                "timeout": timeout,
+            }
+        )
+        if self.probe_error is not None:
+            raise RuntimeError(self.probe_error)
+        return dict(self.probe_result)
+
+    def cancel_browser_probe(self):
+        self.cancel_calls += 1
+        return True
+
+    def process_in_current_netns(self, pid):
+        return pid in self.netns_pids
+
+
+def _vpn_manager(tmp_path, vpn, *, running=True):
+    paths = AppPaths.from_roots(tmp_path / "cfg", tmp_path / "data")
+    paths.ensure()
+    vpn.is_running = bool(running)
+    manager = ChromeManager(
+        paths,
+        browser=BrowserInfo("/bin/true", "Test browser", "1.0", "chrome"),
+        vpn=vpn,
+    )
+    return paths, manager
+
+
+def test_vpn_launch_uses_worker_rpc_and_vpn_flags(tmp_path, monkeypatch):
+    vpn = _FakeVpnController()
+    paths, manager = _vpn_manager(tmp_path, vpn)
+    monkeypatch.setattr(manager, "_matching_pids", lambda: [])
+    result = manager.launch("about:blank", via_vpn=True)
+    assert result == {"running": True, "reused": False, "pid": 7777}
+    assert len(vpn.launch_calls) == 1
+    args, env, log_path = vpn.launch_calls[0]
+    assert args[0].endswith("/bin/true")
+    assert args[-1] == "about:blank"
+    assert f"--user-data-dir={paths.chrome_profile_dir}" in args
+    assert "--no-proxy-server" in args
+    assert "--webrtc-ip-handling-policy=default_public_interface_only" in args
+    assert not any(arg.startswith("--proxy-server") for arg in args)
+    assert not any(arg.startswith("--host-resolver-rules") for arg in args)
+    assert all(
+        verify_vpn_runtime_flags(args, str(paths.chrome_profile_dir)).values()
+    )
+    assert Path(env["XDG_CONFIG_HOME"]).is_relative_to(paths.chrome_profile_dir)
+    assert log_path == str(paths.chrome_log)
+
+
+def test_vpn_launch_reuse_rejects_process_outside_namespace(tmp_path, monkeypatch):
+    import ntd_ip_rotator.chrome_manager as module
+
+    vpn = _FakeVpnController()
+    paths, manager = _vpn_manager(tmp_path, vpn)
+    monkeypatch.setattr(manager, "_matching_pids", lambda: [424242])
+    cmdline = build_vpn_launch_args(
+        "/usr/bin/google-chrome", paths.chrome_profile_dir, "about:blank"
+    )
+    monkeypatch.setattr(module, "_read_cmdline", lambda pid: cmdline)
+    vpn.netns_pids = set()
+    with pytest.raises(RuntimeError, match="namespace"):
+        manager.launch("about:blank", via_vpn=True)
+    assert vpn.launch_calls == []
+
+
+def test_vpn_launch_reuse_rejects_wrong_runtime_flags(tmp_path, monkeypatch):
+    import ntd_ip_rotator.chrome_manager as module
+
+    vpn = _FakeVpnController()
+    paths, manager = _vpn_manager(tmp_path, vpn)
+    monkeypatch.setattr(manager, "_matching_pids", lambda: [424242])
+    cmdline = [
+        "chrome",
+        f"--user-data-dir={paths.chrome_profile_dir}",
+        "--no-proxy-server",
+        "--webrtc-ip-handling-policy=default_public_interface_only",
+    ]
+    monkeypatch.setattr(module, "_read_cmdline", lambda pid: cmdline)
+    vpn.netns_pids = {424242}
+    with pytest.raises(RuntimeError, match="flags"):
+        manager.launch("about:blank", via_vpn=True)
+    assert vpn.launch_calls == []
+
+
+def test_vpn_launch_reuses_verified_browser_inside_namespace(tmp_path, monkeypatch):
+    import ntd_ip_rotator.chrome_manager as module
+
+    vpn = _FakeVpnController()
+    paths, manager = _vpn_manager(tmp_path, vpn)
+    monkeypatch.setattr(manager, "_matching_pids", lambda: [424242])
+    cmdline = build_vpn_launch_args(
+        "/usr/bin/google-chrome", paths.chrome_profile_dir, "about:blank"
+    )
+    monkeypatch.setattr(module, "_read_cmdline", lambda pid: cmdline)
+    vpn.netns_pids = {424242}
+    assert manager.launch("about:blank", via_vpn=True) == {
+        "running": True,
+        "reused": True,
+        "pid": 424242,
+    }
+    assert vpn.launch_calls == []
+
+
+def test_vpn_launch_requires_active_vpn_tunnel(tmp_path, monkeypatch):
+    vpn = _FakeVpnController(running=False)
+    _, manager = _vpn_manager(tmp_path, vpn, running=False)
+    monkeypatch.setattr(manager, "_matching_pids", lambda: [])
+    with pytest.raises(RuntimeError, match="RiseupVPN"):
+        manager.launch("about:blank", via_vpn=True)
+    assert vpn.launch_calls == []
+
+
+def test_vpn_leak_check_runs_worker_probe_and_cleans_profile(tmp_path):
+    vpn = _FakeVpnController()
+    paths, manager = _vpn_manager(tmp_path, vpn)
+    result = manager.run_leak_check(
+        via_vpn=True, expected_exit_ip="51.159.197.108"
+    )
+    assert isinstance(result, LeakCheckResult)
+    assert result.passed is True
+    assert result.is_tor is False
+    assert result.exit_matches_tor is True
+    assert result.chrome_ip == "51.159.197.108"
+    assert result.udp53_sockets == 0
+    assert len(vpn.probe_calls) == 1
+    call = vpn.probe_calls[0]
+    assert call["expected_exit_ip"] == "51.159.197.108"
+    assert call["browser"].name == "Test browser"
+    assert call["timeout"] > 0
+    assert call["profile_dir"].is_relative_to(paths.leak_profiles_dir)
+    assert not call["profile_dir"].exists()
+    assert list(paths.leak_profiles_dir.iterdir()) == []
+
+
+def test_vpn_leak_check_requires_expected_exit(tmp_path):
+    vpn = _FakeVpnController()
+    _, manager = _vpn_manager(tmp_path, vpn)
+    with pytest.raises(RuntimeError, match="exit IP"):
+        manager.run_leak_check(via_vpn=True)
+    assert vpn.probe_calls == []
+
+
+def test_cancel_leak_checks_cancels_vpn_probe(tmp_path):
+    vpn = _FakeVpnController()
+    _, manager = _vpn_manager(tmp_path, vpn)
+    manager.cancel_leak_checks()
+    assert vpn.cancel_calls == 1
+
+
+def test_chrome_diagnostics_report_vpn_namespace_isolation(tmp_path, monkeypatch):
+    import ntd_ip_rotator.chrome_manager as module
+
+    vpn = _FakeVpnController()
+    paths, manager = _vpn_manager(tmp_path, vpn)
+    manager.set_backend("vpn")
+    monkeypatch.setattr(manager, "_matching_pids", lambda: [424242])
+    cmdline = build_vpn_launch_args(
+        "/usr/bin/google-chrome", paths.chrome_profile_dir, "about:blank"
+    )
+    monkeypatch.setattr(module, "_read_cmdline", lambda pid: cmdline)
+    vpn.netns_pids = {424242}
+    checks = {check.name: check for check in manager.build_diagnostics()}
+    isolation = checks["Chrome isolation"]
+    assert isolation.status == "ok"
+    assert "RiseupVPN" in isolation.detail
+    assert "namespace" in isolation.detail
+    assert "Tor" not in isolation.detail
+
+    vpn.netns_pids = set()
+    checks = {check.name: check for check in manager.build_diagnostics()}
+    isolation = checks["Chrome isolation"]
+    assert isolation.status == "warn"
+    assert "namespace" in isolation.detail or "RiseupVPN" in isolation.detail
+
+
+def test_vpn_probe_cancellation_does_not_wait_for_probe_rpc(tmp_path):
+    import threading
+
+    vpn = _FakeVpnController()
+    paths, manager = _vpn_manager(tmp_path, vpn)
+    entered, release, cancelled = (
+        threading.Event(), threading.Event(), threading.Event()
+    )
+    errors = []
+
+    def probe(*args, **kwargs):
+        entered.set()
+        release.wait(3)
+        return dict(vpn.probe_result)
+
+    def cancel():
+        cancelled.set()
+        release.set()
+
+    def run():
+        try:
+            manager.run_leak_check(via_vpn=True, expected_exit_ip="51.159.197.108")
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    vpn.run_browser_probe = probe
+    vpn.cancel_browser_probe = cancel
+    runner = threading.Thread(target=run)
+    stopper = threading.Thread(target=manager.cancel_leak_checks)
+    runner.start()
+    try:
+        assert entered.wait(1)
+        stopper.start()
+        assert cancelled.wait(0.5), "Cancellation blocked behind the probe RPC"
+    finally:
+        release.set()
+        runner.join(3)
+        stopper.join(3)
+    assert any("cancel" in message.lower() for message in errors)
+    assert not list(paths.leak_profiles_dir.iterdir())
