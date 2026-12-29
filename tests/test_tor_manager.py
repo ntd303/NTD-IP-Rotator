@@ -154,6 +154,13 @@ def test_diagnostics_report_is_readable_and_actionable():
     assert "Recovery:" in report
 
 
+def test_diagnostics_default_version_matches_running_application():
+    from ntd_ip_rotator import __version__
+
+    report = build_diagnostics_report([], generated_at=1700000000.0)
+    assert f"Version: {__version__}\n" in report
+
+
 def test_stale_pid_cleanup_only_targets_own_torrc(paths, monkeypatch):
     manager = TorManager(paths, tor_binary="/usr/sbin/tor")
     # A pid file pointing at an unrelated process must never be signalled.

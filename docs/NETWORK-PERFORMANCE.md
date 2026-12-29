@@ -1,8 +1,14 @@
 # Network performance and video-chat compatibility
 
+For the supplied legacy terminal command versus application comparison, see
+[the 2026-12-29 investigation](NETWORK-COMPARISON-2026-12-29.md). It separates
+measured browser throughput, application overhead and the confirmed WebRTC
+proxy-bypass difference. Version 1.1.0 adds an explicit optional VPN path, not
+a proven fix for every slowdown or an uninterrupted-call guarantee.
+
 ## Finding
 
-**Tor is not a suitable replacement for a low-latency, UDP-capable VPN for video chat.** The app's browser proxy cannot carry ordinary UDP WebRTC media. Enabling direct WebRTC traffic would defeat the privacy requirement, so non-proxied UDP remains blocked.
+**Tor is not a suitable replacement for a low-latency, UDP-capable VPN for video chat.** In default Tor mode, the browser proxy cannot carry ordinary UDP WebRTC media. Direct non-proxied UDP remains blocked. Optional RiseupVPN confines UDP/WebRTC inside an isolated VPN namespace instead of exposing the host network.
 
 Tor's [official SOCKS specification](https://spec.torproject.org/socks-extensions.html#extent-of-support) explicitly excludes `UDP ASSOCIATE`. A real local SOCKS test returned reply **7: command not supported**. No UDP packet was sent directly to an internet server.
 
@@ -50,7 +56,9 @@ These tiny transfers include connection/TLS overhead and do **not** establish su
 
 ## Legitimate free VPN alternatives investigated
 
-Provider pages were checked in December 2026. These are candidates, **not installed integrations or locally benchmarked recommendations**. An account and additional system-network permissions are needed; none were created or changed automatically.
+Provider pages were checked in December 2026. The following remain candidates,
+not installed integrations or locally benchmarked recommendations. They require
+separate account/setup decisions; none were created automatically.
 
 | Candidate | Free-plan evidence | Important limits |
 |---|---|---|
@@ -59,7 +67,32 @@ Provider pages were checked in December 2026. These are candidates, **not instal
 
 A full-device UDP-capable VPN tunnel is technically a better fit than Tor SOCKS for real-time media. It must have an enabled kill switch, DNS and IPv6 coverage, and verified fail-closed behavior before relaxing any WebRTC policy. A browser-only proxy/extension is not an equivalent substitute.
 
-No provider was speed-tested without an authorized account/tunnel, so **no VPN speed or leak-free guarantee is claimed**. The existing app still rotates Tor identities; VPN server switching has different semantics and was not added.
+### Optional account-free RiseupVPN backend (1.1.0)
+
+RiseupVPN is donation-funded and requires no account. It is an explicit,
+default-off alternative in Settings. Provider configuration and an anonymous
+client credential are fetched through app-owned Tor with pinned CA validation.
+The provider carrying VPN traffic sees the connecting client address; this is
+not Tor or onion routing.
+
+The app runs OpenVPN and non-root, sandboxed Chrome inside a namespace with only
+loopback and the VPN interface. Host routes/DNS/firewall settings are unchanged.
+VPN startup, rotation and health failures never trigger a Tor/direct fallback.
+App-module live checks verified two different gateway exits, complete Chrome
+leak checks on each, and blocked direct TCP after OpenVPN termination.
+
+A separate pre-integration 20-second synthetic 640×360/15fps WebRTC video test
+between Amsterdam/Paris VPN exits connected with 0 observed lost packets,
+0 dropped frames and 5–7 ms inbound RTP jitter. This was synthetic video, no
+camera/microphone or OmeTV. Short 512 KiB downloads measured 3.269/3.649 Mbit/s;
+256 KiB POSTs measured 1.735/2.031 Mbit/s including request/response overhead.
+They are finite-transfer observations, not sustained link capacity or a matched
+Tor-versus-VPN speedup.
+
+**Switching VPN gateways closes the VPN browser and interrupts active calls.**
+Use a long interval and rotate between calls, not during them. Seamless public-IP
+changes, sustained tunnel stability and live camera/OmeTV quality remain
+unverified. No VPN speed, anonymity or universally leak-free guarantee is made.
 
 ## Reproduce
 

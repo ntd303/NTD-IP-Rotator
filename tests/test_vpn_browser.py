@@ -314,3 +314,100 @@ def test_probe_refuses_to_run_outside_vpn_namespace(tmp_path, monkeypatch):
         run_vpn_browser_probe(browser, profile, "51.158.144.31", timeout=5)
     assert "namespace" in str(excinfo.value).lower()
     assert called == []
+
+
+@pytest.mark.parametrize("completes", [True, False])
+def test_webrtc_probe_waits_for_delayed_ice_but_keeps_timeout_inconclusive(completes):
+    import json
+    import shutil
+    import subprocess
+    from ntd_ip_rotator.vpn_browser import VPN_WEBRTC_JS
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is needed to execute the probe JavaScript deterministically")
+    # The external browser's events arrive after nine virtual seconds. Execute
+    # the real probe script with virtual timers, rather than checking its source.
+    script = r"""
+const nativeSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms) => nativeSetTimeout(fn, ms / 100);
+globalThis.RTCPeerConnection = class {
+  iceGatheringState = 'gathering';
+  createDataChannel() {}
+  async createOffer() { return {}; }
+  async setLocalDescription() {
+    if (COMPLETES) {
+      setTimeout(() => {
+        this.onicecandidate({candidate: {candidate:
+          'candidate:1 1 udp 1 51.159.197.108 5000 typ srflx'}});
+        this.iceGatheringState = 'complete';
+        this.onicegatheringstatechange();
+      }, 9000);
+    }
+  }
+  close() {}
+};
+const result = await (PROBE);
+console.log(JSON.stringify(result));
+""".replace("COMPLETES", "true" if completes else "false").replace("PROBE", VPN_WEBRTC_JS)
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True, text=True, timeout=5, check=True,
+    )
+    candidates = json.loads(result.stdout)
+    errors = [item for item in candidates if item.startswith("probe-error:")]
+    if completes:
+        assert errors == []
+        assert any("typ srflx" in item for item in candidates)
+    else:
+        assert errors == ["probe-error:ICE gathering did not complete"]
+
+
+def test_vpn_webrtc_uses_ipv4_stun_resolved_by_namespace_dns(monkeypatch):
+    import json
+    import shutil
+    import socket
+    import subprocess
+    import ntd_ip_rotator.vpn_browser as module
+
+    def resolve(host, port, family, kind):
+        assert (host, port, family, kind) == (
+            "stun.l.google.com", 19302, socket.AF_INET, socket.SOCK_DGRAM,
+        )
+        return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("74.125.250.129", 19302))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    script = module._vpn_webrtc_probe_script()
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node needed to execute WebRTC JavaScript")
+    harness = r"""
+let observed;
+globalThis.RTCPeerConnection = class {
+  iceGatheringState = 'complete';
+  constructor(options) { observed = options.iceServers[0].urls; }
+  createDataChannel() {}
+  async createOffer() { return {}; }
+  async setLocalDescription() {}
+  close() {}
+};
+await (PROBE);
+console.log(JSON.stringify(observed));
+""".replace("PROBE", script)
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", harness],
+        capture_output=True, text=True, timeout=5, check=True,
+    )
+    assert json.loads(result.stdout) == "stun:74.125.250.129:19302"
+
+
+def test_vpn_webrtc_dns_failure_is_not_silently_ignored(monkeypatch):
+    import socket
+    import ntd_ip_rotator.vpn_browser as module
+
+    def unavailable(*args, **kwargs):
+        raise socket.gaierror("VPN DNS unavailable")
+
+    monkeypatch.setattr(socket, "getaddrinfo", unavailable)
+    with pytest.raises(RuntimeError, match="STUN"):
+        module._vpn_webrtc_probe_script()

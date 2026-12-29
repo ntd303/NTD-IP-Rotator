@@ -6,6 +6,8 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Iterable
 
+from . import __version__
+
 
 @dataclass(frozen=True)
 class DiagnosticCheck:
@@ -20,7 +22,7 @@ class DiagnosticCheck:
 def build_diagnostics_report(
     checks: Iterable[DiagnosticCheck],
     generated_at: float | None = None,
-    app_version: str = "1.0.0",
+    app_version: str = __version__,
     backend: str = "tor",
 ) -> str:
     generated_at = time.time() if generated_at is None else generated_at

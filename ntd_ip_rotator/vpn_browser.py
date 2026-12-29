@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -59,7 +60,7 @@ VPN_WEBRTC_JS = r"""
     await pc.setLocalDescription(await pc.createOffer());
     await new Promise((resolve) => {
       if (pc.iceGatheringState === 'complete') return resolve();
-      const timer = setTimeout(resolve, 6000);
+      const timer = setTimeout(resolve, 15000);
       pc.onicegatheringstatechange = () => {
         if (pc.iceGatheringState === 'complete') {
           clearTimeout(timer);
@@ -78,6 +79,25 @@ VPN_WEBRTC_JS = r"""
   return found;
 })()
 """
+
+
+def _vpn_webrtc_probe_script() -> str:
+    # Called only after namespace verification. This tunnel is IPv4-only;
+    # allowing Chrome to try the STUN hostname's IPv6 records can leave ICE
+    # gathering pending for ~40 seconds despite a valid IPv4 candidate.
+    try:
+        addresses = socket.getaddrinfo(
+            "stun.l.google.com", 19302, socket.AF_INET, socket.SOCK_DGRAM
+        )
+        for item in addresses:
+            address = ipaddress.ip_address(item[4][0])
+            if address.version == 4 and address.is_global and not address.is_multicast:
+                return VPN_WEBRTC_JS.replace(
+                    "stun:stun.l.google.com:19302", f"stun:{address}:19302"
+                )
+    except (OSError, ValueError, IndexError, TypeError) as exc:
+        raise RuntimeError(f"VPN DNS could not resolve the STUN IPv4 endpoint: {exc}") from exc
+    raise RuntimeError("VPN DNS returned no public IPv4 STUN endpoint.")
 
 
 def build_vpn_launch_args(
@@ -614,11 +634,11 @@ def run_vpn_browser_probe(
             result = client.call(
                 "Runtime.evaluate",
                 {
-                    "expression": VPN_WEBRTC_JS,
+                    "expression": _vpn_webrtc_probe_script(),
                     "awaitPromise": True,
                     "returnByValue": True,
                 },
-                timeout=max(2.0, min(12.0, remaining)),
+                timeout=max(2.0, min(20.0, remaining)),
             )
             if result.get("exceptionDetails"):
                 raise RuntimeError("WebRTC JavaScript evaluation failed")

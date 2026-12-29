@@ -1,18 +1,18 @@
 # NTD IP Rotator
 
-A native, user-local Linux desktop app for Tor exit-IP rotation and a separate Chrome/Chromium session. Python 3, GTK4 and Libadwaita; no Electron, VPN subscription or paid API.
+A native, user-local Linux desktop app for Tor exit-IP rotation and a separate Chrome/Chromium session, with an optional **RiseupVPN** backend. Python 3, GTK4 and Libadwaita; no Electron, VPN subscription or paid API.
 
-**This is not a system VPN or Tor Browser.** Only traffic explicitly using the app's SOCKS proxy is routed through Tor. Your other applications and normal Chrome session are unchanged. Chrome fingerprinting, sign-ins and browsing habits can still identify you.
+**This is not a system VPN or Tor Browser.** Tor is the default; only traffic explicitly using its SOCKS proxy goes through Tor. Optional RiseupVPN carries the isolated browser's traffic instead. Other applications and normal Chrome are unchanged. Fingerprinting, sign-ins and browsing habits can still identify you.
 
 ## Install
 
 ### Debian package (Kali Rolling / recent Debian-compatible desktops)
 
-Download `ntd-ip-rotator_1.0.0_all.deb` and install with APT so its declared GTK,
-Tor and Python dependencies are resolved:
+Build or obtain `ntd-ip-rotator_1.1.0_all.deb` and install with APT so its declared GTK,
+Tor, OpenVPN, namespace-tooling and Python dependencies are resolved:
 
 ```sh
-sudo apt install ./ntd-ip-rotator_1.0.0_all.deb
+sudo apt install ./ntd-ip-rotator_1.1.0_all.deb
 ntd-ip-rotator
 ```
 
@@ -34,6 +34,11 @@ On Kali Linux Rolling, the system prerequisites are Python 3.11+, `python3-gi`, 
 ```sh
 sudo apt install python3-gi python3-gi-cairo python3-cairo gir1.2-gtk-4.0 gir1.2-adw-1 python3-venv tor
 ```
+
+For the optional VPN backend, also install `openvpn` (2.6+), `iproute2` and
+`util-linux`. Unprivileged user, network and mount namespaces and `/dev/net/tun`
+must be available; the app reports an error instead of requesting elevated
+host networking permissions or falling back to direct traffic.
 
 Run the installer **without sudo**:
 
@@ -58,6 +63,31 @@ Closing the app window keeps rotation running while protection is active, unless
 
 Keyboard: `Ctrl+1/2/3` switches pages, `Ctrl+R` requests rotation, `Ctrl+L` launches Chrome, `Ctrl+,` opens Settings, `Ctrl+Q` quits.
 
+### Optional RiseupVPN
+
+1. **Stop Protection**, then open **Settings → Rotation → Protection backend**.
+2. Read the provider disclosure and explicitly select **RiseupVPN**. Tor remains
+   the default for new installations. Changing backend is refused while active.
+3. Choose an interval appropriate for your session, then start protection. First
+   setup fetches pinned provider configuration and an anonymous client credential
+   through app-owned Tor; the VPN itself does **not** route through Tor.
+4. Launch the isolated Chrome session and run its leak check. The app verifies
+   its public exit from inside the VPN namespace, not from the host.
+
+**RiseupVPN carries the traffic and sees your connecting IP. It is not Tor and
+provides no onion routing.** The browser can use UDP/WebRTC inside the tunnel;
+that does not establish anonymity, site access or live video quality.
+
+**Switching VPN gateway or stopping protection closes the VPN browser and
+interrupts calls/downloads.** Changing a public IP cannot preserve an existing
+network connection unchanged. A short interval is unsuitable during a call;
+choose a long interval and finish the call before rotating. Seamless IP changes,
+long-duration stability and live OmeTV/camera/microphone quality are not verified.
+No website restriction or ban bypass is provided.
+
+VPN failures stop protection with an error: there is **no automatic fallback**
+to Tor or direct host routing. To change back, stop protection and select Tor.
+
 ## What rotation means
 
 - Tor's `NEWNYM` request is rate-limited. A request is **not a guarantee of a different IP**.
@@ -68,12 +98,23 @@ Keyboard: `Ctrl+1/2/3` switches pages, `Ctrl+R` requests rotation, `Ctrl+L` laun
 - IP/location services can fail or rate-limit Tor exits. Country lookup now uses Tor's offline GeoIP database first; city accuracy is not guaranteed.
 - A leak check probes a temporary headless browser's Tor exit, WebRTC behavior, DNS-related launch policies and observable UDP DNS sockets. It is a **point-in-time diagnostic, not proof of anonymity or a complete packet-capture audit**. Local socket visibility may be restricted.
 - Settings/history/logs are stored locally and may contain IP addresses.
+- With RiseupVPN selected, rotation switches provider gateways and verifies a
+  genuinely different exit before counting a successful change. An unchanged
+  exit retries other gateways a bounded number of times, then reports unchanged.
+  It never uses Tor's NEWNYM cooldown. Counters/history include both backends.
 
 ## Isolation and storage
 
 The app owns a separate user-mode Tor process. SOCKS listens only on `127.0.0.1:9050`; control listens only on `127.0.0.1:9051`, with cookie authentication. Configuration is backed up before app-owned torrc changes. **`/etc/tor/torrc`, system proxy settings and your normal Chrome profile are never edited by the app.**
 
 Chrome uses a separate profile, SOCKS5 with remote DNS, no direct proxy fallback, disabled QUIC/background networking, and restricted non-proxied WebRTC UDP. Browser flags are mitigations, not a firewall or Tor Browser's anti-fingerprinting protections.
+
+In VPN mode, OpenVPN and Chrome run inside an isolated user/network/mount
+namespace containing only loopback and `ntdvpn0`. A host-side Unix-socket relay
+carries encrypted OpenVPN UDP to the selected Riseup gateway. The namespace
+uses VPN DNS and has no host-network interface or direct fallback route. Chrome
+runs non-root with its sandbox enabled, without Tor proxy flags. Host routes,
+DNS and firewall rules are never changed.
 
 Default paths (standard `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` overrides are honored):
 
@@ -84,6 +125,11 @@ Default paths (standard `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` ove
 | Isolated Chrome profile | `~/.local/share/ntd-ip-rotator/chrome-profile/` |
 | Logs | `~/.local/share/ntd-ip-rotator/logs/` |
 | Temporary leak-check profiles | `~/.cache/ntd-ip-rotator/leak-profiles/` |
+| Private VPN provider configuration/credential | `~/.config/ntd-ip-rotator/vpn/` |
+| VPN worker sockets/logs | `~/.local/share/ntd-ip-rotator/vpn-run/` |
+
+Provider files use mode `0600`, inside `0700` directories. Do not share the
+credential or browser profile. Credentials and runtime data are not packaged.
 
 If ports 9050/9051 are occupied by another Tor service, the app reports a conflict. It will not stop another service or silently change system settings. Use **Diagnostics**, check **Logs**, then retry once the conflict is resolved.
 
@@ -114,13 +160,20 @@ python3 -m pytest -o addopts='' -q
 python3 scripts/build_deb.py
 ```
 
-The tests cover Tor configuration/control safety, rotation/state/persistence, proxy/IP checking, Chrome arguments and leak-result interpretation, UI presentation, GTK runtime regressions and sandboxed install/uninstall. GTK tests skip when no display is available. Tests do not need a live Tor connection.
+The tests cover Tor/VPN lifecycle and fail-closed behavior, provider pinning,
+Chrome policies, namespace relay/RPC, rotation/state/persistence, presentation,
+GTK regressions and sandboxed install/uninstall. GTK and real-namespace tests
+skip where the host lacks the relevant support. Unit/package tests do not need
+a live Tor or VPN connection; live evidence is reported separately.
 
 Core modules are in `ntd_ip_rotator/`; GTK pages and CSS are in `ntd_ip_rotator/ui/`; deployment helpers are in `scripts/`; the desktop template is in `assets/`.
 
 See [network measurements and video-chat limitations](docs/NETWORK-PERFORMANCE.md).
-Tor does not support UDP; this app does not claim to make OmeTV or other
-real-time video-chat services work reliably. No direct WebRTC bypass is enabled.
+Tor does not support UDP. The optional VPN path supports UDP inside its tunnel,
+not a direct WebRTC bypass. This app does not claim to make OmeTV or other
+real-time video-chat services work reliably. See the
+[comparison and scoped evidence](docs/NETWORK-COMPARISON-2026-12-29.md) and
+[1.1.0 notes](RELEASE-v1.1.0.md).
 
 ## License
 

@@ -23,7 +23,7 @@ def package(tmp_path_factory):
         capture_output=True, text=True, timeout=45,
     )
     assert built.returncode == 0, built.stdout + built.stderr
-    path = output / "ntd-ip-rotator_1.0.0_all.deb"
+    path = output / "ntd-ip-rotator_1.1.0_all.deb"
     assert path.is_file()
     return path
 
@@ -35,6 +35,7 @@ def test_deb_declares_dependencies_and_contains_no_runtime_private_files(package
     for dependency in (
         "python3-gi", "python3-gi-cairo", "gir1.2-adw-1", "tor", "python3-stem",
         "python3-requests", "python3-socks", "python3-websocket", "python3-babel", "python3-psutil",
+        "openvpn", "iproute2", "util-linux",
     ):
         assert dependency in metadata
     dependencies = subprocess.check_output(
@@ -48,10 +49,15 @@ def test_deb_declares_dependencies_and_contains_no_runtime_private_files(package
         assert "./usr/share/applications/com.ntd.IpRotator.desktop" in names
         assert "./usr/share/icons/hicolor/scalable/apps/com.ntd.IpRotator.svg" in names
         assert "./usr/lib/ntd-ip-rotator/ntd_ip_rotator/ui/style.css" in names
+        assert "./usr/lib/ntd-ip-rotator/ntd_ip_rotator/vpn_worker.py" in names
+        assert "./usr/lib/ntd-ip-rotator/ntd_ip_rotator/vpn_provider.py" in names
+        assert "./usr/share/doc/ntd-ip-rotator/docs/NETWORK-COMPARISON-2026-12-29.md" in names
+        assert "./usr/share/doc/ntd-ip-rotator/RELEASE-v1.1.0.md" in names
         for member in archive:
             assert member.uid == member.gid == 0
             assert not any(part in member.name for part in (
                 "__pycache__", "control_auth_cookie", "history.json", "state.json", ".git/",
+                "client.pem", "client.ovpn", "provider-ca.crt", "provider.json",
             ))
             if member.isfile():
                 content = archive.extractfile(member).read()
@@ -69,7 +75,7 @@ def test_extracted_package_launcher_works_outside_source(package, tmp_path):
         capture_output=True, text=True,
     )
     assert version.returncode == 0, version.stderr
-    assert version.stdout.strip() == "NTD IP Rotator 1.0.0"
+    assert version.stdout.strip() == "NTD IP Rotator 1.1.0"
     desktop = root / "usr/share/applications/com.ntd.IpRotator.desktop"
     subprocess.run(["desktop-file-validate", str(desktop)], check=True)
 

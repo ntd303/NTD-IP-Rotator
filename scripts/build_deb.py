@@ -23,6 +23,7 @@ DEPENDENCIES = (
     "python3-stem", "python3-requests", "python3-socks", "python3-websocket",
     "python3-babel", "python3-psutil", "desktop-file-utils", "hicolor-icon-theme",
     "chromium | google-chrome-stable",
+    "openvpn (>= 2.6)", "iproute2", "util-linux",
 )
 
 
@@ -33,7 +34,7 @@ def build(output: Path) -> Path:
     version = project["version"]
     epoch = int(os.environ.get(
         "SOURCE_DATE_EPOCH",
-        str(int(datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp())),
+        str(int(datetime(2026, 12, 29, tzinfo=timezone.utc).timestamp())),
     ))
     output.mkdir(parents=True, exist_ok=True)
     destination = output / f"{PACKAGE}_{version}_all.deb"
@@ -64,6 +65,11 @@ def build(output: Path) -> Path:
         shutil.copyfile(ROOT / "README.md", documentation / "README.md")
         (documentation / "docs").mkdir()
         shutil.copyfile(ROOT / "docs/NETWORK-PERFORMANCE.md", documentation / "docs/NETWORK-PERFORMANCE.md")
+        shutil.copyfile(
+            ROOT / "docs/NETWORK-COMPARISON-2026-12-29.md",
+            documentation / "docs/NETWORK-COMPARISON-2026-12-29.md",
+        )
+        shutil.copyfile(ROOT / f"RELEASE-v{version}.md", documentation / f"RELEASE-v{version}.md")
         shutil.copyfile(ROOT / "LICENSE", documentation / "LICENSE")
         (documentation / "copyright").write_text(
             "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
@@ -75,10 +81,11 @@ def build(output: Path) -> Path:
         )
         changelog = (
             f"{PACKAGE} ({version}) unstable; urgency=medium\n\n"
-            "  * Initial native GTK/Libadwaita release with isolated Tor/Chrome,\n"
-            "    verified rotation, offline-first location and fail-closed diagnostics.\n\n"
+            "  * Keep Tor as default; add explicit opt-in RiseupVPN with isolated\n"
+            "    namespace routing, verified gateway rotation and fail-closed Chrome.\n"
+            "  * Disclose provider visibility and connection interruption on switch.\n\n"
             " -- NTD IP Rotator contributors <noreply@users.noreply.github.com>  "
-            "Mon, 28 Dec 2026 00:00:00 +0000\n"
+            "Tue, 29 Dec 2026 00:00:00 +0000\n"
         )
         (documentation / "changelog.gz").write_bytes(gzip.compress(changelog.encode(), mtime=0))
         control = stage / "DEBIAN"
@@ -91,10 +98,12 @@ def build(output: Path) -> Path:
             f"Installed-Size: {(size + 1023) // 1024}\n"
             f"Depends: {', '.join(DEPENDENCIES)}\n"
             "Homepage: https://github.com/ntd303/NTD-IP-Rotator\n"
-            "Description: Native Tor exit rotator with isolated Chrome integration\n"
+            "Description: Native Tor and optional RiseupVPN exit rotator\n"
             " User-mode Tor, automatic and manual identity requests, verified exit\n"
             " changes, diagnostics and an isolated SOCKS5 browser profile.\n"
-            " This is not a system VPN or Tor Browser. Tor does not support UDP.\n"
+            " Optional RiseupVPN carries browser traffic in a fail-closed network\n"
+            " namespace without changing host routes or DNS. The provider sees\n"
+            " the connecting client address. This is not a system VPN or Tor Browser.\n"
         )
         (control / "md5sums").write_text("".join(
             f"{hashlib.md5(path.read_bytes()).hexdigest()}  {path.relative_to(stage)}\n"

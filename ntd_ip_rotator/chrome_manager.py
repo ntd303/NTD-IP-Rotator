@@ -1080,7 +1080,7 @@ class ChromeManager:
                 self.browser,
                 probe_dir,
                 expected,
-                timeout=max(5.0, self.probe_timeout),
+                timeout=max(45.0, self.probe_timeout),
             )
             if self._probe_cancel.is_set():
                 raise RuntimeError("Chrome leak check cancelled during shutdown.")

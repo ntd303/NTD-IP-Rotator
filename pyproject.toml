@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ntd-ip-rotator"
-version = "1.0.0"
-description = "Lightweight GTK4/Libadwaita Tor IP rotator with isolated Chrome SOCKS5 integration"
+version = "1.1.0"
+description = "GTK4/Libadwaita Tor exit rotator with optional isolated RiseupVPN and Chrome integration"
 requires-python = ">=3.11"
 dependencies = [
     "stem>=1.8.2",

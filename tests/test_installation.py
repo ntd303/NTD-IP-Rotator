@@ -55,7 +55,7 @@ def test_user_install_runs_outside_source_and_uninstall_keeps_data(sandbox):
         capture_output=True, text=True, timeout=15,
     )
     assert version.returncode == 0, version.stderr
-    assert "NTD IP Rotator 1.0.0" in version.stdout
+    assert "NTD IP Rotator 1.1.0" in version.stdout
     assert (target / "ntd_ip_rotator/ui/style.css").is_file()
     desktop = Path(env["XDG_DATA_HOME"]) / f"applications/{APP_ID}.desktop"
     icon = Path(env["XDG_DATA_HOME"]) / f"icons/hicolor/scalable/apps/{APP_ID}.svg"
