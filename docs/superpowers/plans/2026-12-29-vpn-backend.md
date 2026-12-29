@@ -1,5 +1,11 @@
 # Explicit RiseupVPN Backend Implementation Plan
 
+**Execution status:** All seven tasks completed, followed by the regression-tested
+final review fixes. Final suite: 292 passing tests. Real app-module checks
+verified distinct gateway exits, both browser probes and fail-closed disconnect.
+Checkboxes below retain the original implementation sequence; execution
+evidence and limits are summarized in `docs/NETWORK-COMPARISON-2026-12-29.md`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add an explicit, default-off RiseupVPN network backend that rotates the public exit IP while keeping existing Tor behavior unchanged and refusing any silent fallback.
@@ -178,4 +184,4 @@
 
 - Coverage: settings, provider pinning, browser policy, namespace worker/relay, engine lifecycle/rotation/fail-closed, Chrome netns, UI disclosure, tests, live evidence, package docs all have tasks.
 - Type consistency: backend values `"tor"`/`"vpn"`; provider `ProviderGateway`/`ProviderBundle`; `VpnHealth.healthy`; `LeakCheckResult` reused with `is_tor=False` and `exit_matches_tor` representing match to app's exit for VPN (UI words it as VPN exit).
-- Untested live path remains real provider login/credential expiry, long-duration VPN stability and real OmeTV/camera/microphone quality; docs must state these limits.
+- Credential renewal/expiry, long-duration VPN stability and real OmeTV/camera/microphone quality remain unverified; docs state these limits. RiseupVPN requires no account login.

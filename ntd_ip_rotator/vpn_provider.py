@@ -269,13 +269,29 @@ def parse_anonymous_credential(text: str) -> str:
             raise VpnProviderError("Provider credential PEM block is empty.")
     key_pem = key_match.group(0).strip()
     cert_pem = cert_match.group(0).strip()
-    return key_pem + "\n" + cert_pem + "\n"
+    combined = key_pem + "\n" + cert_pem + "\n"
+    try:
+        # Use the established SSL parser to validate DER and the key/cert pair.
+        # NamedTemporaryFile is mode 0600 and always removed, even on failure.
+        with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8",
+                                         prefix="ntd-vpn-credential-") as handle:
+            handle.write(combined)
+            handle.flush()
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_cert_chain(handle.name, password="")
+    except (OSError, ValueError) as exc:
+        raise VpnProviderError(
+            "Provider credential does not contain a valid matching certificate and private key."
+        ) from exc
+    return combined
 
 
 def _validate_config_path(path: Any) -> str:
     text = str(path)
     if not text or any(ch in text for ch in "\r\n\0"):
         raise VpnProviderError("OpenVPN file path is invalid.")
+    if any(ch.isspace() or ch in '"\\#;' for ch in text):
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return text
 
 
@@ -472,7 +488,10 @@ def load_provider_bundle(paths: AppPaths) -> ProviderBundle | None:
             paths.vpn_credential_file.read_text(encoding="utf-8")
         )
         config_text = paths.vpn_config_file.read_text(encoding="utf-8")
-        if "dev ntdvpn0" not in config_text or "remote 127.0.0.1 " not in config_text:
+        expected = build_openvpn_config(
+            options, paths.vpn_ca_file, paths.vpn_credential_file
+        )
+        if config_text != expected:
             return None
         return ProviderBundle(
             gateways=tuple(gateways),

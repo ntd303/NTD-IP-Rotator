@@ -34,6 +34,7 @@ from .vpn_browser import (
     run_vpn_browser_probe,
     verify_vpn_namespace,
 )
+from .vpn_provider import build_openvpn_config, VpnProviderError
 
 WORKER_SOCKET = "worker.sock"
 HOST_SOCKET = "host.sock"
@@ -143,19 +144,21 @@ def _validate_config(config_path: Path) -> str:
         raise WorkerError(f"Could not read provider OpenVPN config: {exc}") from exc
     if len(text) > 1024 * 1024 or "\0" in text:
         raise WorkerError("Provider OpenVPN config is invalid.")
-    lines = {line.strip() for line in text.splitlines()}
-    required = {
-        "dev ntdvpn0",
-        f"remote 127.0.0.1 {VPN_RELAY_PORT}",
-        "proto udp4",
-        "script-security 1",
-    }
-    missing = sorted(required - lines)
-    if missing:
-        raise WorkerError(
-            "Provider OpenVPN config is missing required isolated settings: "
-            + ", ".join(missing)
+    try:
+        metadata = json.loads(
+            config_path.with_name("provider.json").read_text(encoding="utf-8")
         )
+        if not isinstance(metadata, dict):
+            raise ValueError("Provider metadata is not an object")
+        expected = build_openvpn_config(
+            metadata.get("openvpn_options"),
+            config_path.with_name("provider-ca.crt"),
+            config_path.with_name("client.pem"),
+        )
+    except (OSError, ValueError, TypeError, VpnProviderError) as exc:
+        raise WorkerError("Could not validate canonical provider configuration.") from exc
+    if text != expected:
+        raise WorkerError("Provider OpenVPN config differs from the canonical isolated settings.")
     return text
 
 
@@ -291,6 +294,13 @@ class WorkerUdpRelay:
                     except OSError:
                         if self._stop.is_set():
                             break
+
+    @property
+    def is_alive(self) -> bool:
+        return bool(
+            not self._closed and not self._stop.is_set()
+            and self._thread is not None and self._thread.is_alive()
+        )
 
     def close(self) -> None:
         if self._closed:
@@ -506,20 +516,29 @@ class VpnWorkerRuntime:
         raise WorkerError(f"Unknown worker command: {command}")
 
     def _is_ready(self) -> bool:
-        with self._lock:
-            proc = self._openvpn
-            return bool(
-                self._ready
-                and proc is not None
-                and proc.poll() is None
-                and not self.shutdown_event.is_set()
-            )
+        return bool(self.status()["ready"])
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             proc = self._openvpn
             openvpn_running = proc is not None and proc.poll() is None
-            ready = bool(self._ready and openvpn_running)
+            ready = bool(
+                self._ready and openvpn_running and not self.shutdown_event.is_set()
+            )
+            relay = self._relay
+        detail = ""
+        if ready:
+            network_ok, names, detail = verify_vpn_namespace()
+            relay_ok = relay is not None and relay.is_alive
+            with self._lock:
+                self._interfaces = names
+                if not network_ok or not relay_ok:
+                    self._ready = False
+                    self.shutdown_event.set()
+                    if not relay_ok:
+                        detail = "VPN namespace UDP relay is not running"
+                ready = bool(self._ready and not self.shutdown_event.is_set())
+        with self._lock:
             uptime = (
                 max(0.0, time.monotonic() - self._ready_at)
                 if ready and self._ready_at is not None
@@ -532,6 +551,7 @@ class VpnWorkerRuntime:
                 "interfaces": list(self._interfaces),
                 "openvpn_running": openvpn_running,
                 "uptime_seconds": round(uptime, 3),
+                "detail": detail,
             }
 
     def mark_ready(self, interfaces: Sequence[str]) -> None:

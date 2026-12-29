@@ -130,7 +130,8 @@ def _provider_echo_server():
     return sock, received, stop, thread
 
 
-def test_real_namespace_start_relay_stop_and_host_safety(tmp_path):
+@pytest.mark.parametrize("drop_tunnel", [False, True])
+def test_real_namespace_start_relay_stop_and_host_safety(tmp_path, drop_tunnel):
     paths = _paths(tmp_path)
     fake_openvpn = _fake_openvpn(tmp_path / "fake-openvpn")
     provider, received, stop_server, server_thread = _provider_echo_server()
@@ -175,6 +176,16 @@ def test_real_namespace_start_relay_stop_and_host_safety(tmp_path):
         counters = manager._relay.counters()
         assert counters["to_provider_datagrams"] >= 1
         assert counters["from_provider_datagrams"] >= 1
+        if drop_tunnel:
+            subprocess.run([
+                "nsenter", "--preserve-credentials", "--target", str(worker_pid),
+                "--user", "--net", "--", "ip", "link", "delete", "ntdvpn0",
+            ], check=True, capture_output=True)
+            status = manager._rpc("status", timeout=3.0)
+            assert status["tunnel_ready"] is False
+            assert status["ready"] is False
+            assert status["interfaces"] == ["lo"]
+            assert manager.health().healthy is False
     finally:
         manager.stop()
         stop_server.set()

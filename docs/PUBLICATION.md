@@ -12,9 +12,10 @@ are prepared for:
 - Assets: `dist/v1.1.0/ntd-ip-rotator_1.1.0_all.deb`, `dist/v1.1.0/SHA256SUMS`
 - Release body: `RELEASE-v1.1.0.md`
 
-**Do not push this new source or publish/update a release until the owner
-explicitly approves.** Reuse `ntd303/NTD-IP-Rotator`; do not create another
-repository or replace the preserved v1.0.0 assets.
+The owner approved installation and publication of **v1.1.0** after the final
+review and verification. Reuse `ntd303/NTD-IP-Rotator`; do not create another
+repository or replace the preserved v1.0.0 assets. This approval does not extend
+to unrelated future releases or changes to repository visibility.
 
 An authenticated GitHub session authorized for `ntd303` is also required. Never
 paste a personal access token into source code, terminal command arguments,

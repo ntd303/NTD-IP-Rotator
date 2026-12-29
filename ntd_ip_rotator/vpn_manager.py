@@ -743,9 +743,14 @@ class VpnManager:
             if was_running:
                 LOG.info("RiseupVPN stopped.")
 
-    def switch_gateway(self) -> ProviderGateway:
+    def switch_gateway(
+        self, cancel_event: threading.Event | None = None
+    ) -> ProviderGateway:
         """Switch to a different provider gateway; fail closed on error."""
         with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                self._cleanup_locked()
+                raise VpnError("RiseupVPN gateway switch cancelled.")
             if not self.is_running:
                 raise VpnError("RiseupVPN is not running.")
             bundle = load_provider_bundle(self.paths)
@@ -763,7 +768,7 @@ class VpnManager:
             target = self._choose_next_gateway(bundle, current)
             self._cleanup_locked()
             try:
-                self._start_with_bundle_locked(bundle, target, None, None, 90.0)
+                self._start_with_bundle_locked(bundle, target, None, cancel_event, 90.0)
             except Exception as exc:
                 self._cleanup_locked()
                 if isinstance(exc, VpnError):
@@ -881,8 +886,11 @@ class VpnManager:
     def health(self) -> VpnHealth:
         with self._lock:
             proc = self._process
+            relay = self._relay
             if proc is None:
                 return VpnHealth(False, False, "RiseupVPN is not running")
+            if relay is None or not relay.is_alive:
+                return VpnHealth(False, False, "RiseupVPN host UDP relay is not running")
             code = proc.poll()
             if code is not None:
                 return VpnHealth(
@@ -1024,7 +1032,14 @@ class VpnManager:
         return result
 
     def cancel_browser_probe(self) -> bool:
-        if not self.is_running:
+        # Cancelling must not wait for startup/rotation's lifecycle lock.
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            running = self.is_running
+        finally:
+            self._lock.release()
+        if not running:
             return False
         try:
             self._rpc("cancel_probe", timeout=3.0)

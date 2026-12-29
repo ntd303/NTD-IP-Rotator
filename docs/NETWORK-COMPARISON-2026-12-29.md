@@ -6,8 +6,8 @@
 performance fix.** The app now offers explicit, default-off RiseupVPN alongside
 unchanged default Tor behavior. Provider disclosure and namespace isolation are
 implemented; app-module live gateway/Chrome/disconnect checks passed below.
-The installed app and published v1.0.0 release have not been updated by this
-work. Public push/release remains approval-gated.
+The owner subsequently approved local installation and publication of 1.1.0
+to the existing repository. The original v1.0.0 release assets are preserved.
 
 The supplied legacy Chrome command has a reproducible privacy difference:
 WebRTC can send UDP without using the SOCKS proxy. The application blocks that
@@ -130,11 +130,11 @@ The local HTTP responder also received one direct loopback request from each
 legacy variant and none from the application variants. This proves an implicit
 localhost bypass difference; it is **not** evidence of a public-IP leak.
 
-The runtime verifier currently accepts either WebRTC switch
-(`verify_runtime_flags()` in `ntd_ip_rotator/chrome_manager.py`). Consequently,
-switch presence alone must not be treated as behavioral proof. Rejecting the
-ineffective force-only variant is a proposed narrowly scoped safety correction,
-not an implemented speed improvement.
+The original runtime verifier accepted either WebRTC switch. The 1.1.0 safety
+pass now requires the tested effective `--webrtc-ip-handling-policy` switch.
+Normal Tor launch flags are unchanged; reuse/diagnostics reject the ineffective
+force-only variant. This is a narrow verification correction, not a speedup or
+an anonymity guarantee.
 
 No experiment demonstrates whether the real IP was exposed historically.
 It does show that the original command permits a path that can expose the
@@ -362,6 +362,14 @@ No host DNS/public-IP check or direct WebRTC fallback was introduced.
 These checks establish scoped connectivity, distinct exits and fail-closed
 behavior on this machine, not durable service availability, credential renewal,
 all possible leak classes, live OmeTV access or real camera/microphone quality.
+
+The final review also reproduced missing-tunnel health, stale asynchronous
+results, cancellation lock ordering, permissive cached configurations,
+unverified newly launched browser PIDs and malformed credential acceptance.
+Regression tests now cover these cases. Cached configurations must match the
+canonical isolated config, credentials must parse as a matching key/certificate,
+health checks inspect current namespace/relay state, obsolete checks are
+discarded and a new VPN browser is verified before success is reported.
 
 ## Local diagnostic evidence
 

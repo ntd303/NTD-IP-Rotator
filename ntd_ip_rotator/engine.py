@@ -147,6 +147,12 @@ class RotatorEngine:
         except Exception as exc:
             LOG.warning("Could not update Chrome backend context: %s", exc)
 
+    def _context_current(self, backend: str, generation: threading.Event) -> bool:
+        return (
+            not self._shutdown and self.settings.backend == backend
+            and generation is self._cancel_event
+        )
+
     def _vpn_status(self) -> dict[str, Any]:
         try:
             raw = self.vpn.status()
@@ -322,6 +328,8 @@ class RotatorEngine:
                     LOG.warning("Could not stop RiseupVPN while switching backend: %s", exc)
             with self._lock:
                 self.settings.backend = backend
+                self._cancel_event.set()
+                self._cancel_event = threading.Event()
                 try:
                     self._settings_store.save(self.settings)
                 except Exception as exc:
@@ -698,6 +706,7 @@ class RotatorEngine:
             if self._state == "stopping":
                 return True
             self._cancel_event.set()
+            self._cancel_event = threading.Event()
             self._state = "stopping"
             self._next_rotation_at = None
             LOG.info("Stopping protection.")
@@ -842,7 +851,7 @@ class RotatorEngine:
                 if self._state == "stopping":
                     return
             try:
-                self.vpn.switch_gateway()
+                self.vpn.switch_gateway(cancel_event=cancel)
             except Exception as exc:
                 if cancel.is_set() or self._shutdown:
                     return
@@ -1251,6 +1260,7 @@ class RotatorEngine:
                 busy = False
                 self._leak_check_running = True
                 exit_ip = self._current.ip
+                generation = self._cancel_event
         if not allowed:
             if not busy:
                 if backend == "vpn":
@@ -1266,7 +1276,7 @@ class RotatorEngine:
             return False
         self._emit_update()
         thread = threading.Thread(
-            target=self._leak_check_worker, args=(exit_ip, backend),
+            target=self._leak_check_worker, args=(exit_ip, backend, generation),
             name="ntd-leak-check", daemon=True,
         )
         with self._lock:
@@ -1277,10 +1287,12 @@ class RotatorEngine:
             thread.start()
         return True
 
-    def _leak_check_worker(self, exit_ip: str, backend: str = "tor") -> None:
+    def _leak_check_worker(
+        self, exit_ip: str, backend: str, generation: threading.Event
+    ) -> None:
         try:
             with self._lock:
-                if self._shutdown:
+                if not self._context_current(backend, generation):
                     return
             if backend == "vpn":
                 result = self.chrome.run_leak_check(
@@ -1290,48 +1302,48 @@ class RotatorEngine:
                 result = self.chrome.run_leak_check(tor_exit_ip=exit_ip)
             data = result.to_dict() if hasattr(result, "to_dict") else dict(result)
             with self._lock:
-                if self._shutdown:
+                if (not self._context_current(backend, generation)
+                        or self._state != "connected"):
                     return
                 self._leak_check = data
                 self._save_state_locked()
-            if data.get("passed"):
-                LOG.info("Leak check passed: %s", data.get("summary", ""))
-                if backend == "vpn":
-                    if data.get("exit_matches_tor") is False:
-                        message = (
-                            "Leak check passed: Chrome is on a different verified "
-                            "RiseupVPN exit "
-                            f"({data.get('chrome_ip')}) than the app ({exit_ip})."
-                        )
-                    else:
-                        message = (
-                            "Leak check passed: Chrome exit matches RiseupVPN "
-                            f"({data.get('chrome_ip') or exit_ip})."
-                        )
-                elif data.get("exit_matches_tor") is False:
-                    message = (
-                        "Leak check passed: Chrome is on a different verified Tor exit "
-                        f"({data.get('chrome_ip')}) than the app ({exit_ip})."
-                    )
-                else:
-                    message = (
-                        "Leak check passed: Chrome exit matches Tor "
-                        f"({data.get('chrome_ip') or exit_ip})."
-                    )
-                self._toast(message, "success")
-            else:
-                LOG.warning("Leak check found issues: %s", data.get("summary", ""))
-                self._toast(
-                    f"Leak check found issues: {data.get('summary', 'review the details')}",
-                    "warning",
-                )
+                self._leak_result_toast(data, exit_ip, backend)
         except Exception as exc:
-            LOG.error("Leak check failed: %s", exc)
-            self._toast(f"Leak check failed: {exc}", "error")
+            with self._lock:
+                if self._context_current(backend, generation):
+                    LOG.error("Leak check failed: %s", exc)
+                    self._toast(f"Leak check failed: {exc}", "error")
         finally:
             with self._lock:
                 self._leak_check_running = False
             self._emit_update()
+
+    def _leak_result_toast(self, data: dict[str, Any], exit_ip: str, backend: str) -> None:
+        """Publish only while the caller holds the lifecycle lock."""
+        if data.get("passed"):
+            LOG.info("Leak check passed: %s", data.get("summary", ""))
+            if backend == "vpn":
+                message = (
+                    "Leak check passed: Chrome exit matches RiseupVPN "
+                    f"({data.get('chrome_ip') or exit_ip})."
+                )
+            elif data.get("exit_matches_tor") is False:
+                message = (
+                    "Leak check passed: Chrome is on a different verified Tor exit "
+                    f"({data.get('chrome_ip')}) than the app ({exit_ip})."
+                )
+            else:
+                message = (
+                    "Leak check passed: Chrome exit matches Tor "
+                    f"({data.get('chrome_ip') or exit_ip})."
+                )
+            self._toast(message, "success")
+        else:
+            LOG.warning("Leak check found issues: %s", data.get("summary", ""))
+            self._toast(
+                f"Leak check found issues: {data.get('summary', 'review the details')}",
+                "warning",
+            )
 
     # ------------------------------------------------------------- diagnostics
     def run_diagnostics(self) -> bool:
@@ -1339,17 +1351,20 @@ class RotatorEngine:
             if self._shutdown or self._diagnostics_running:
                 return False
             self._diagnostics_running = True
+            backend, generation = self.settings.backend, self._cancel_event
         self._emit_update()
         threading.Thread(
-            target=self._diagnostics_worker, name="ntd-diagnostics", daemon=True
+            target=self._diagnostics_worker, args=(backend, generation),
+            name="ntd-diagnostics", daemon=True
         ).start()
         return True
 
-    def _diagnostics_worker(self) -> None:
+    def _diagnostics_worker(self, backend: str, generation: threading.Event) -> None:
         checks: list[DiagnosticCheck] = []
         try:
             with self._lock:
-                backend = self.settings.backend
+                if not self._context_current(backend, generation):
+                    return
             sources = (
                 (self.vpn, self.chrome)
                 if backend == "vpn"
@@ -1462,7 +1477,7 @@ class RotatorEngine:
                 "generated_at": generated_at,
             }
             with self._lock:
-                if not self._shutdown:
+                if self._context_current(backend, generation):
                     self._diagnostics = diagnostics
             LOG.info("Diagnostics report generated.")
         except Exception as exc:
@@ -1621,6 +1636,7 @@ class RotatorEngine:
             if self._shutdown:
                 return
             self._shutdown = True
+            self._cancel_event.set()
         self._shutdown_event.set()
         cancel_probes = getattr(self.chrome, "cancel_leak_checks", None)
         if cancel_probes is not None:
@@ -1628,11 +1644,6 @@ class RotatorEngine:
                 cancel_probes()
             except Exception:
                 LOG.exception("Could not cancel temporary Chrome probes")
-        try:
-            with self._lock:
-                self._cancel_event.set()
-        except Exception:
-            pass
         try:
             self.vpn.stop()
         except Exception as exc:

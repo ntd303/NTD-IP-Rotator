@@ -286,7 +286,8 @@ def test_browser_child_config_and_cache_do_not_use_normal_chrome(tmp_path, probe
     browser = tmp_path / "fake-chrome"
     browser.write_text(
         "#!/usr/bin/python3\nimport os,json,time\n"
-        f"with open({str(captured)!r}, 'w') as f: json.dump(dict(os.environ),f)\n"
+        f"with open({str(captured) + '.tmp'!r}, 'w') as f: json.dump(dict(os.environ),f)\n"
+        f"os.replace({str(captured) + '.tmp'!r}, {str(captured)!r})\n"
         "time.sleep(10)\n"
     )
     browser.chmod(0o755)
@@ -511,9 +512,13 @@ def _vpn_manager(tmp_path, vpn, *, running=True):
 
 
 def test_vpn_launch_uses_worker_rpc_and_vpn_flags(tmp_path, monkeypatch):
+    import ntd_ip_rotator.chrome_manager as module
+
     vpn = _FakeVpnController()
     paths, manager = _vpn_manager(tmp_path, vpn)
     monkeypatch.setattr(manager, "_matching_pids", lambda: [])
+    monkeypatch.setattr(module, "_read_cmdline", lambda pid: vpn.launch_calls[0][0])
+    vpn.netns_pids = {7777}
     result = manager.launch("about:blank", via_vpn=True)
     assert result == {"running": True, "reused": False, "pid": 7777}
     assert len(vpn.launch_calls) == 1
@@ -530,6 +535,26 @@ def test_vpn_launch_uses_worker_rpc_and_vpn_flags(tmp_path, monkeypatch):
     )
     assert Path(env["XDG_CONFIG_HOME"]).is_relative_to(paths.chrome_profile_dir)
     assert log_path == str(paths.chrome_log)
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_new_vpn_launch_does_not_report_success_for_dead_browser(tmp_path, monkeypatch, running):
+    vpn = _FakeVpnController()
+    vpn.launch_response = {"ok": True, "pid": 987654321, "running": running}
+    _, manager = _vpn_manager(tmp_path, vpn)
+    monkeypatch.setattr(manager, "_matching_pids", lambda: [])
+    with pytest.raises(RuntimeError, match="Chrome|browser"):
+        manager.launch("about:blank", via_vpn=True)
+
+
+def test_tor_runtime_verifier_rejects_ineffective_force_only_webrtc_flag(tmp_path):
+    profile = tmp_path / "tor-profile"
+    args = build_launch_args("/usr/bin/google-chrome", profile, "about:blank")
+    force_only = [
+        arg for arg in args
+        if arg != "--webrtc-ip-handling-policy=disable_non_proxied_udp"
+    ]
+    assert verify_runtime_flags(force_only, str(profile))["webrtc_restricted"] is False
 
 
 def test_vpn_launch_reuse_rejects_process_outside_namespace(tmp_path, monkeypatch):

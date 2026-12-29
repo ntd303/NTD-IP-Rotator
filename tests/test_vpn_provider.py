@@ -7,6 +7,9 @@ import hashlib
 import json
 import stat
 import ssl
+import re
+import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -40,15 +43,22 @@ RQIgAQj003fHNaIWVth97ldbW7RFHIlPBMOpzlnIAXGRGqsCIQDM0Jup2mwcolhm
 4tgylCf58Z5pmt7bXAn6fBtoFbwjmA==
 -----END CERTIFICATE-----
 """
-_KEY_B64 = base64.b64encode(b"fake-key-material-for-tests").decode()
-_CERT_B64 = base64.b64encode(b"fake-certificate-for-tests").decode()
-CRED_PEM = f"""-----BEGIN PRIVATE KEY-----
-{_KEY_B64}
------END PRIVATE KEY-----
------BEGIN CERTIFICATE-----
-{_CERT_B64}
------END CERTIFICATE-----
-"""
+def _test_credential():
+    # Generate throwaway unit-test material, never a provider/user credential.
+    with tempfile.TemporaryDirectory(prefix="ntd-test-credential-") as directory:
+        key, cert = Path(directory) / "key.pem", Path(directory) / "cert.pem"
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+            "-keyout", str(key), "-out", str(cert), "-days", "1",
+            "-subj", "/CN=ntd-unit-test.invalid",
+        ], capture_output=True, check=True)
+        return key.read_text() + cert.read_text()
+
+
+CRED_PEM = _test_credential()
+_KEY_B64 = re.search(r"BEGIN PRIVATE KEY-----\s*(.*?)\s*-----END", CRED_PEM, re.S)[1]
+_CERT_B64 = re.search(r"BEGIN CERTIFICATE-----\s*(.*?)\s*-----END", CRED_PEM, re.S)[1]
 
 
 def _gateway(host="vpn13-ams.riseup.net", ip="51.158.144.31", location="Amsterdam",
@@ -195,6 +205,29 @@ def test_parse_anonymous_credential_extracts_combined_pem():
         parse_anonymous_credential(CRED_PEM + "\x00")
     with pytest.raises(VpnProviderError):
         parse_anonymous_credential("")
+
+
+@pytest.mark.parametrize("kind", ["base64-junk", "mismatched-pair"])
+def test_invalid_credentials_never_replace_a_valid_bundle(tmp_path, kind):
+    paths = _paths(tmp_path)
+    save_provider_bundle(paths, _payload())
+    before = paths.vpn_credential_file.read_bytes()
+    if kind == "base64-junk":
+        body = base64.b64encode(b"not DER certificate or key data").decode()
+        invalid = (
+            f"-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n"
+            f"-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"
+        )
+    else:
+        other = _test_credential()
+        other_cert = re.search(
+            r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", other, re.S
+        )[0]
+        invalid = CRED_PEM.split("-----BEGIN CERTIFICATE-----")[0] + other_cert
+    with pytest.raises(VpnProviderError):
+        save_provider_bundle(paths, {**_payload(), "credential_pem": invalid})
+    assert paths.vpn_credential_file.read_bytes() == before
+    assert load_provider_bundle(paths) is not None
 
 
 def test_parse_metadata_accepts_udp_openvpn_gateways_and_deduplicates():
@@ -408,6 +441,44 @@ def test_load_provider_bundle_returns_none_when_incomplete_or_tampered(tmp_path)
     save_provider_bundle(paths3, _payload())
     paths3.vpn_ca_file.write_text(CA_PEM.replace("MRUFQIFJv", "MRUFQIFJx"))
     assert load_provider_bundle(paths3) is None
+
+
+@pytest.mark.parametrize("extra", [
+    "script-security 2\nup /bin/true\n",
+    "plugin /nonexistent/plugin.so\n",
+    "setenv UNSAFE yes\n",
+    "remote 8.8.8.8 1194\n",
+])
+def test_cached_config_and_worker_reject_added_or_overriding_directives(tmp_path, extra):
+    from ntd_ip_rotator.vpn_worker import WorkerError, _validate_config
+
+    paths = _paths(tmp_path)
+    save_provider_bundle(paths, _payload())
+    with paths.vpn_config_file.open("a") as handle:
+        handle.write(extra)
+    assert load_provider_bundle(paths) is None
+    with pytest.raises(WorkerError):
+        _validate_config(paths.vpn_config_file)
+
+
+def test_openvpn_accepts_quoted_config_paths_without_connecting(tmp_path):
+    import shutil
+    import subprocess
+
+    binary = shutil.which("openvpn") or "/usr/sbin/openvpn"
+    if not Path(binary).is_file():
+        pytest.skip("OpenVPN unavailable")
+    directory = tmp_path / 'a space "quoted"'
+    directory.mkdir()
+    config = directory / "client.ovpn"
+    config.write_text(build_openvpn_config(
+        {}, directory / "ca.crt", directory / "client.pem",
+    ))
+    result = subprocess.run(
+        [binary, "--config", str(config), "--show-ciphers"],
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_save_provider_bundle_rejects_unsafe_payload_and_keeps_previous(tmp_path):

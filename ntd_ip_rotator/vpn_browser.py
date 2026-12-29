@@ -297,6 +297,7 @@ def _ip_json(*args: str) -> Any:
 
 def verify_vpn_namespace() -> tuple[bool, list[str], str]:
     """Check that the current network namespace has only lo + ntdvpn0."""
+    names: list[str] = []
     try:
         links = _ip_json("-j", "link", "show")
         names = sorted({
@@ -328,7 +329,7 @@ def verify_vpn_namespace() -> tuple[bool, list[str], str]:
             )
         return ok, names, detail
     except Exception as exc:
-        return False, [], f"Namespace verification failed: {exc}"
+        return False, names, f"Namespace verification failed: {exc}"
 
 
 def count_non_vpn_udp53(

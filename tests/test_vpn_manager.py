@@ -552,11 +552,13 @@ def test_rpc_rejects_non_json_and_error_responses(tmp_path):
     sock_path = paths.vpn_run_dir / "control.sock"
     responses = [b"not json\n", b'{"ok": false, "error": "bad worker"}\n']
     seen = []
+    ready = threading.Event()
 
     def serve():
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(sock_path))
         listener.listen(1)
+        ready.set()
         for response in responses:
             conn, _ = listener.accept()
             with conn:
@@ -572,9 +574,7 @@ def test_rpc_rejects_non_json_and_error_responses(tmp_path):
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 2.0
-    while not sock_path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert ready.wait(2.0), "Test control socket did not start listening"
     with pytest.raises(VpnError):
         manager._rpc("status", timeout=2.0)
     with pytest.raises(VpnError) as excinfo:
@@ -610,6 +610,33 @@ def test_status_snapshot_and_diagnostics_disclose_vpn_not_tor(tmp_path):
     assert "not Tor" in joined
     assert "provider sees" in joined.lower()
     assert "Tor verified" not in joined
+
+
+def test_health_fails_when_host_relay_stops_even_if_worker_says_ready(tmp_path):
+    paths = _paths(tmp_path)
+    _save_bundle(paths)
+    manager = _started_manager(paths, FakeSpawn(), FakeRpc())
+    try:
+        manager._relay.close()
+        assert manager.health().healthy is False
+    finally:
+        manager.stop()
+
+
+def test_gateway_switch_honors_cancel_before_starting_replacement(tmp_path):
+    paths = _paths(tmp_path)
+    _save_bundle(paths)
+    spawn = FakeSpawn()
+    manager = _started_manager(paths, spawn, FakeRpc())
+    cancel = threading.Event()
+    cancel.set()
+    try:
+        with pytest.raises(VpnError, match="cancel"):
+            manager.switch_gateway(cancel_event=cancel)
+        assert len(spawn.processes) == 1
+        assert manager.is_running is False
+    finally:
+        manager.stop()
 
 
 def test_launch_browser_probe_and_netns_helpers(tmp_path, monkeypatch):

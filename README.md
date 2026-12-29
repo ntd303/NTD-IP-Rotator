@@ -165,6 +165,8 @@ Chrome policies, namespace relay/RPC, rotation/state/persistence, presentation,
 GTK regressions and sandboxed install/uninstall. GTK and real-namespace tests
 skip where the host lacks the relevant support. Unit/package tests do not need
 a live Tor or VPN connection; live evidence is reported separately.
+Provider tests use the local `openssl` command to generate disposable test
+certificates; no real provider key is committed.
 
 Core modules are in `ntd_ip_rotator/`; GTK pages and CSS are in `ntd_ip_rotator/ui/`; deployment helpers are in `scripts/`; the desktop template is in `assets/`.
 

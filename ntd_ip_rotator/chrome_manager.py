@@ -261,8 +261,7 @@ def verify_runtime_flags(args: Sequence[str], profile_dir: str) -> dict[str, boo
         ),
         "quic_disabled": "--disable-quic" in args,
         "webrtc_restricted": (
-            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in args
-            or "--webrtc-ip-handling-policy=disable_non_proxied_udp" in args
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp" in args
         ),
         "loopback_bypass_closed": "--proxy-bypass-list=<-loopback>" in args,
         "background_networking_disabled": "--disable-background-networking" in args,
@@ -688,6 +687,19 @@ class ChromeManager:
         pid = response.get("pid") if isinstance(response, dict) else None
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
             raise RuntimeError("RiseupVPN worker returned an invalid Chrome PID.")
+        if response.get("running") is not True:
+            raise RuntimeError("Chrome exited while the VPN worker was launching the browser.")
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                self._verified_vpn_browser_pid([pid])
+                break
+            except RuntimeError as exc:
+                if not Path(f"/proc/{pid}").is_dir():
+                    raise RuntimeError("Chrome exited before VPN browser verification.") from exc
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Chrome VPN browser could not be verified: {exc}") from exc
+                time.sleep(0.05)
         LOG.info(
             "%s is running (pid %s) inside the RiseupVPN namespace with VPN browser flags.",
             self.browser.name,

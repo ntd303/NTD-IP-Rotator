@@ -136,7 +136,7 @@ class FakeVpn:
                 pass
         self.running = False
 
-    def switch_gateway(self):
+    def switch_gateway(self, cancel_event=None):
         if self.gate_switch:
             self.switch_entered.set()
             if not self.switch_release.wait(3.0):
@@ -894,3 +894,90 @@ def test_snapshot_does_not_wait_for_busy_vpn_manager(env):
         release.set()
         holder.join(3)
         reader.join(3)
+
+
+def test_shutdown_signals_cancellation_before_busy_manager_lock(env):
+    manager = VpnManager(env.paths, tor=env.tor)
+    env.engine.vpn = manager
+    env.chrome = env.engine.chrome = __import__(
+        "ntd_ip_rotator.chrome_manager", fromlist=["ChromeManager"]
+    ).ChromeManager(env.paths, browser=env.chrome.browser, vpn=manager)
+    entered = threading.Event()
+    cancel = env.engine._cancel_event
+
+    def connecting():
+        with manager._lock:
+            entered.set()
+            cancel.wait(3)
+
+    holder = threading.Thread(target=connecting)
+    stopper = threading.Thread(target=env.engine.shutdown)
+    holder.start()
+    try:
+        assert entered.wait(1)
+        stopper.start()
+        assert cancel.wait(0.5), "Shutdown waited for VPN lock before cancelling startup"
+    finally:
+        cancel.set()
+        holder.join(3)
+        stopper.join(3)
+    assert not stopper.is_alive()
+
+
+@pytest.mark.parametrize("transition", ["backend", "restart", "rotation"])
+def test_obsolete_leak_result_and_toast_are_discarded(env, transition, monkeypatch):
+    env.start_vpn()
+    entered, release = threading.Event(), threading.Event()
+
+    def delayed_probe(**kwargs):
+        entered.set()
+        release.wait(3)
+        return env.chrome.leak_result
+
+    monkeypatch.setattr(env.chrome, "run_leak_check", delayed_probe)
+    assert env.engine.run_leak_check()
+    assert entered.wait(1)
+    try:
+        if transition == "backend":
+            env.engine.stop()
+            wait_until(lambda: env.engine.state() == "stopped")
+            env.engine.set_backend("tor")
+            env.engine.start()
+        elif transition == "restart":
+            env.engine.restart()
+        else:
+            env.engine.request_rotation()
+        wait_until(lambda: env.engine.state() == "connected")
+        release.set()
+        wait_until(lambda: not env.engine.snapshot()["leak_check_running"])
+        assert env.engine.snapshot()["leak_check"] is None
+        assert not any(
+            "Leak check passed" in item["message"] for item in env.payloads("toast")
+        )
+    finally:
+        release.set()
+
+
+def test_obsolete_diagnostics_cannot_repopulate_after_backend_switch(env, monkeypatch):
+    env.start_vpn()
+    entered, release = threading.Event(), threading.Event()
+
+    def delayed_diagnostics():
+        entered.set()
+        release.wait(3)
+        return [DiagnosticCheck("Old VPN observation", "ok", "obsolete")]
+
+    monkeypatch.setattr(env.vpn, "build_diagnostics", delayed_diagnostics)
+    assert env.engine.run_diagnostics()
+    assert entered.wait(1)
+    try:
+        env.engine.stop()
+        wait_until(lambda: env.engine.state() == "stopped")
+        env.engine.set_backend("tor")
+        env.engine.start()
+        wait_until(lambda: env.engine.state() == "connected")
+        release.set()
+        wait_until(lambda: not env.engine.snapshot()["diagnostics_running"])
+        assert env.engine.snapshot()["diagnostics"] is None
+    finally:
+        release.set()

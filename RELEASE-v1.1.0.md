@@ -12,6 +12,11 @@ the default.** This is not a system-wide VPN or Tor Browser.
 - Gateway switching that counts a change only after verifying a different exit.
 - Backend-aware Chrome/leak checks, diagnostics, history and provider disclosure.
 - Debian dependencies for OpenVPN, iproute2 and util-linux.
+- Review-driven checks for current tunnel/relay health, stale asynchronous
+  results, prompt cancellation, canonical cached configs, valid certificate/key
+  pairs and verified new browser launches; quoted XDG paths.
+- Tor runtime verification requires the behaviorally effective WebRTC policy
+  flag; ordinary Tor launch flags remain unchanged.
 
 ## Verified locally
 
