@@ -100,6 +100,7 @@ class HistoryEntry:
     country: str = ""
     city: str = ""
     region: str = ""
+    backend: str = "tor"
 
     @property
     def location_label(self) -> str:
@@ -145,6 +146,11 @@ class HistoryEntry:
             country=_str(raw.get("country")),
             city=_str(raw.get("city")),
             region=_str(raw.get("region")),
+            backend=(
+                _str(raw.get("backend"))
+                if _str(raw.get("backend")) in {"tor", "vpn"}
+                else "tor"
+            ),
         )
 
 

@@ -20,6 +20,15 @@ DEFAULT_INTERVAL = 30
 MIN_INTERVAL = 10
 MAX_INTERVAL = 86_400
 DEFAULT_LAUNCH_URL = "https://check.torproject.org/"
+VALID_BACKENDS: tuple[str, ...] = ("tor", "vpn")
+DEFAULT_BACKEND = "tor"
+
+
+def validate_backend(value: Any) -> str:
+    """Return a supported network backend name or raise ValueError."""
+    if not isinstance(value, str) or value not in VALID_BACKENDS:
+        raise ValueError("Backend must be 'tor' or 'vpn'.")
+    return value
 
 
 def validate_interval(value: Any) -> int:
@@ -77,12 +86,19 @@ class AppSettings:
     notifications: bool = True
     background_on_close: bool = True
     launch_url: str = DEFAULT_LAUNCH_URL
+    backend: str = DEFAULT_BACKEND
 
     @classmethod
     def from_dict(cls, raw: Any) -> "AppSettings":
         settings = cls()
         if not isinstance(raw, dict):
             return settings
+        if "backend" in raw:
+            try:
+                settings.backend = validate_backend(raw["backend"])
+            except ValueError:
+                LOG.warning("Ignoring invalid saved network backend; using Tor")
+                settings.backend = DEFAULT_BACKEND
         if "interval_seconds" in raw:
             try:
                 settings.interval_seconds = validate_interval(raw["interval_seconds"])

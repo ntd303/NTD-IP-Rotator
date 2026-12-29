@@ -10,11 +10,14 @@ import pytest
 from ntd_ip_rotator.models import HistoryEntry, IpInfo, PersistentState
 from ntd_ip_rotator.paths import AppPaths
 from ntd_ip_rotator.settings import (
+    DEFAULT_BACKEND,
     DEFAULT_INTERVAL,
+    VALID_BACKENDS,
     AppSettings,
     HistoryStore,
     PersistentStateStore,
     SettingsStore,
+    validate_backend,
     validate_interval,
 )
 
@@ -143,6 +146,73 @@ def test_state_store_roundtrip_with_ip_info(tmp_path):
 
     (tmp_path / "state.json").write_text("bad json")
     assert store.load().identity_requests == 0
+
+
+def test_validate_backend_and_settings_default_roundtrip(tmp_path):
+    assert VALID_BACKENDS == ("tor", "vpn")
+    assert DEFAULT_BACKEND == "tor"
+    assert validate_backend("tor") == "tor"
+    assert validate_backend("vpn") == "vpn"
+    for bad in ("", "wireguard", "VPN", None, 1, True):
+        with pytest.raises(ValueError):
+            validate_backend(bad)
+
+    store = SettingsStore(tmp_path / "settings.json")
+    settings = store.load()
+    assert settings.backend == "tor"
+
+    settings.backend = "vpn"
+    store.save(settings)
+    assert store.load().backend == "vpn"
+
+    (tmp_path / "settings.json").write_text(json.dumps({"backend": "unknown"}))
+    assert store.load().backend == "tor"
+    (tmp_path / "settings.json").write_text(json.dumps({"backend": 5}))
+    assert store.load().backend == "tor"
+
+
+def test_paths_include_private_vpn_layout(tmp_path):
+    paths = AppPaths.from_roots(tmp_path / "cfg", tmp_path / "data")
+    assert paths.vpn_dir == paths.config_dir / "vpn"
+    assert paths.vpn_run_dir == paths.data_dir / "vpn-run"
+    assert paths.vpn_ca_file == paths.vpn_dir / "provider-ca.crt"
+    assert paths.vpn_credential_file == paths.vpn_dir / "client.pem"
+    assert paths.vpn_provider_file == paths.vpn_dir / "provider.json"
+    assert paths.vpn_config_file == paths.vpn_dir / "client.ovpn"
+
+    paths.ensure()
+    for directory in (paths.vpn_dir, paths.vpn_run_dir):
+        assert directory.is_dir()
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert paths.vpn_dir in paths.all_directories()
+    assert paths.vpn_run_dir in paths.all_directories()
+
+
+def test_history_entry_backend_roundtrip_default_and_invalid(tmp_path):
+    plain = HistoryEntry(timestamp=1.0, ip="203.0.113.7")
+    assert plain.backend == "tor"
+    assert plain.to_dict()["backend"] == "tor"
+
+    vpn_entry = HistoryEntry(
+        timestamp=2.0, ip="198.51.100.9", backend="vpn", is_tor=False
+    )
+    raw = vpn_entry.to_dict()
+    assert raw["backend"] == "vpn"
+    restored = HistoryEntry.from_dict(raw)
+    assert restored is not None
+    assert restored.backend == "vpn"
+    assert restored.is_tor is False
+
+    legacy = HistoryEntry.from_dict({"timestamp": 3.0, "ip": "192.0.2.4"})
+    assert legacy is not None
+    assert legacy.backend == "tor"
+    invalid = HistoryEntry.from_dict({"timestamp": 4.0, "ip": "192.0.2.5", "backend": "nope"})
+    assert invalid is not None
+    assert invalid.backend == "tor"
+
+    store = HistoryStore(tmp_path / "history.json")
+    store.append(vpn_entry)
+    assert store.load()[0].backend == "vpn"
 
 
 def test_ip_info_location_label_skips_blanks_and_duplicates():

@@ -30,6 +30,12 @@ class AppPaths:
     history_file: Path
     chrome_profile_dir: Path
     leak_profiles_dir: Path
+    vpn_dir: Path
+    vpn_run_dir: Path
+    vpn_ca_file: Path
+    vpn_credential_file: Path
+    vpn_provider_file: Path
+    vpn_config_file: Path
 
     @classmethod
     def default(cls) -> "AppPaths":
@@ -54,6 +60,8 @@ class AppPaths:
         cache_dir = cache_root / APP_DIR_NAME
         tor_data_dir = data_dir / "tor"
         logs_dir = data_dir / "logs"
+        vpn_dir = config_dir / "vpn"
+        vpn_run_dir = data_dir / "vpn-run"
         return cls(
             config_dir=config_dir,
             data_dir=data_dir,
@@ -72,6 +80,12 @@ class AppPaths:
             history_file=data_dir / "history.json",
             chrome_profile_dir=data_dir / "chrome-profile",
             leak_profiles_dir=cache_dir / "leak-profiles",
+            vpn_dir=vpn_dir,
+            vpn_run_dir=vpn_run_dir,
+            vpn_ca_file=vpn_dir / "provider-ca.crt",
+            vpn_credential_file=vpn_dir / "client.pem",
+            vpn_provider_file=vpn_dir / "provider.json",
+            vpn_config_file=vpn_dir / "client.ovpn",
         )
 
     def ensure(self) -> None:
@@ -85,6 +99,8 @@ class AppPaths:
             self.backups_dir,
             self.chrome_profile_dir,
             self.leak_profiles_dir,
+            self.vpn_dir,
+            self.vpn_run_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             try:
@@ -102,4 +118,6 @@ class AppPaths:
             self.backups_dir,
             self.chrome_profile_dir,
             self.leak_profiles_dir,
+            self.vpn_dir,
+            self.vpn_run_dir,
         )
