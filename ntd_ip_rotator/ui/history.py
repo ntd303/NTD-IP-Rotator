@@ -76,7 +76,10 @@ class HistoryPage(Gtk.Box):
         title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         title_box.set_hexpand(True)
         title_box.append(Gtk.Label(label="EXIT HISTORY", xalign=0.0, css_classes=["eyebrow"]))
-        title_box.append(Gtk.Label(label="Verified Tor exits", xalign=0.0, css_classes=["page-title"]))
+        self._heading = Gtk.Label(
+            label="Verified Tor exits", xalign=0.0, css_classes=["page-title"]
+        )
+        title_box.append(self._heading)
         subtitle = Gtk.Label(
             label="Every verified public exit recorded by the rotator, newest first.",
             xalign=0.0,
@@ -183,7 +186,9 @@ class HistoryPage(Gtk.Box):
         badges.append(_make_badge(trigger_label(entry), variant))
         if entry.trigger != "initial" and not entry.changed:
             badges.append(_make_badge("IP unchanged", "amber"))
-        if entry.is_tor is False:
+        if entry.backend == "vpn":
+            badges.append(_make_badge("VPN · not Tor", ""))
+        elif entry.is_tor is False:
             badges.append(_make_badge("Not Tor", "rose"))
         right.append(badges)
 
@@ -206,6 +211,16 @@ class HistoryPage(Gtk.Box):
     # ------------------------------------------------------------------ snapshot
     def apply_snapshot(self, snapshot: dict[str, Any]) -> None:
         history: list[HistoryEntry] = list(snapshot.get("history") or [])
+        via_vpn = snapshot.get("backend") == "vpn"
+        has_vpn = via_vpn or any(entry.backend == "vpn" for entry in history)
+        self._heading.set_text("Verified exit IPs" if has_vpn else "Verified Tor exits")
+        self._empty.set_description(
+            "Start RiseupVPN protection and your first verified VPN exit will appear here. "
+            "Gateway switches record whether the public exit IP actually changed."
+            if via_vpn else
+            "Start protection and your first verified Tor exit will appear here. "
+            "Each rotation then records whether Tor actually changed the exit IP."
+        )
         try:
             signature = history_signature(history)
         except Exception:

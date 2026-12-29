@@ -17,7 +17,7 @@ from ..settings import (  # noqa: E402
     MIN_INTERVAL,
     AppSettings,
 )
-from .formatting import preset_index_for  # noqa: E402
+from .formatting import preset_index_for, provider_disclosure_text  # noqa: E402
 
 CUSTOM_INDEX = len(INTERVAL_PRESETS)
 
@@ -81,6 +81,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         self._build_browser_page(settings, snapshot)
         self._build_application_page(settings)
         self._built = True
+        self.apply_snapshot(snapshot)
         try:
             self.connect("closed", lambda *_: self.close_dialog())
         except Exception:
@@ -97,6 +98,23 @@ class SettingsDialog(Adw.PreferencesDialog):
         page = Adw.PreferencesPage()
         page.set_title("Rotation")
         _set_icon(page, "view-refresh-symbolic")
+
+        network = Adw.PreferencesGroup()
+        network.set_title("Network backend")
+        self._backend_combo = Adw.ComboRow()
+        self._backend_combo.set_title("Protection backend")
+        self._backend_combo.set_subtitle("Change only while protection is stopped.")
+        self._backend_combo.set_model(Gtk.StringList.new([
+            "Tor (default)", "RiseupVPN (explicit opt-in)",
+        ]))
+        self._backend_combo.connect("notify::selected", self._on_backend_changed)
+        network.add(self._backend_combo)
+        self._disclosure_row = _info_row(
+            "RiseupVPN provider and privacy", provider_disclosure_text(),
+            "dialog-information-symbolic",
+        )
+        network.add(self._disclosure_row)
+        page.add(network)
 
         group = Adw.PreferencesGroup()
         group.set_title("Automatic rotation")
@@ -133,14 +151,13 @@ class SettingsDialog(Adw.PreferencesDialog):
         self._spin_row = spin
         group.add(spin)
 
-        group.add(
-            _info_row(
-                "Requests vs. verified changes",
-                "Tor may reuse the same exit after NEWNYM. An identity request is counted "
-                "as soon as Tor accepts it; a verified change is counted only after a different "
-                "public exit IP is confirmed. Changing the interval reschedules the next rotation.",
-            )
+        self._counter_row = _info_row(
+            "Requests vs. verified changes",
+            "Tor may reuse the same exit after NEWNYM. An identity request is counted "
+            "as soon as Tor accepts it; a verified change is counted only after a different "
+            "public exit IP is confirmed. Changing the interval reschedules the next rotation.",
         )
+        group.add(self._counter_row)
         page.add(group)
         self.add(page)
 
@@ -173,14 +190,13 @@ class SettingsDialog(Adw.PreferencesDialog):
         chrome_group.add(
             _info_row("Detected browser", found, "web-browser-symbolic")
         )
-        chrome_group.add(
-            _info_row(
-                "SOCKS5 proxy",
-                "127.0.0.1:9050 · remote DNS resolved through Tor · QUIC, background "
-                "networking and non-proxied UDP disabled · WebRTC restricted to the proxy.",
-                "network-transmit-receive-symbolic",
-            )
+        self._proxy_row = _info_row(
+            "SOCKS5 proxy",
+            "127.0.0.1:9050 · remote DNS resolved through Tor · QUIC, background "
+            "networking and non-proxied UDP disabled · WebRTC restricted to the proxy.",
+            "network-transmit-receive-symbolic",
         )
+        chrome_group.add(self._proxy_row)
         chrome_group.add(
             _info_row(
                 "Isolated profile",
@@ -189,14 +205,13 @@ class SettingsDialog(Adw.PreferencesDialog):
                 "security-high-symbolic",
             )
         )
-        chrome_group.add(
-            _info_row(
-                "Existing browser sessions",
-                "Stopping protection does not close the isolated Chrome window. Pages already "
-                "open may keep old sockets or fail until Chrome is restarted for a fresh circuit.",
-                "dialog-information-symbolic",
-            )
+        self._sessions_row = _info_row(
+            "Existing browser sessions",
+            "Stopping protection does not close the isolated Chrome window. Pages already "
+            "open may keep old sockets or fail until Chrome is restarted for a fresh circuit.",
+            "dialog-information-symbolic",
         )
+        chrome_group.add(self._sessions_row)
         page.add(chrome_group)
         self.add(page)
 
@@ -237,13 +252,11 @@ class SettingsDialog(Adw.PreferencesDialog):
         storage.add(_info_row("Configuration", str(self.paths.config_dir), None))
         storage.add(_info_row("Data and history", str(self.paths.data_dir), None))
         storage.add(_info_row("Logs", str(self.paths.logs_dir), None))
-        storage.add(
-            _info_row(
-                "Tor (user mode)",
-                "SOCKS 127.0.0.1:9050 · Control 127.0.0.1:9051 · cookie authentication",
-                None,
-            )
+        self._network_storage_row = _info_row(
+            "Tor (user mode)",
+            "SOCKS 127.0.0.1:9050 · Control 127.0.0.1:9051 · cookie authentication",
         )
+        storage.add(self._network_storage_row)
         storage.add(
             _info_row(
                 "Uninstall behaviour",
@@ -265,6 +278,82 @@ class SettingsDialog(Adw.PreferencesDialog):
         )
         page.add(about)
         self.add(page)
+
+    def _on_backend_changed(self, combo: Adw.ComboRow, _pspec: Any) -> None:
+        if self._syncing or not self._built:
+            return
+        selected = int(combo.get_selected())
+        if selected not in (0, 1):
+            return
+        backend = "vpn" if selected == 1 else "tor"
+        try:
+            self.engine.set_backend(backend)
+        except Exception as exc:
+            self._toast(str(exc), "error")
+        self.apply_snapshot(self.engine.snapshot())
+
+    def apply_snapshot(self, snapshot: dict[str, Any]) -> None:
+        """Keep backend controls and disclosures aligned with the active session."""
+        via_vpn = (snapshot.get("backend")
+                   or (snapshot.get("settings") or {}).get("backend")) == "vpn"
+        self._syncing = True
+        try:
+            self._backend_combo.set_selected(1 if via_vpn else 0)
+            self._backend_combo.set_sensitive(
+                snapshot.get("state", "stopped") in ("stopped", "error")
+            )
+        finally:
+            self._syncing = False
+        self._combo.set_subtitle(
+            "How often RiseupVPN switches gateway; each switch interrupts active connections."
+            if via_vpn else
+            "How often Tor is asked for a fresh circuit while protection is running."
+        )
+        self._counter_row.set_subtitle(
+            "A VPN request is counted when a gateway switch succeeds. A verified change "
+            "requires a different public exit IP; gateways can share an exit. Counters "
+            "include both backends. Gateway changes interrupt calls and existing connections."
+            if via_vpn else
+            "Tor may reuse the same exit after NEWNYM. An identity request is counted "
+            "as soon as Tor accepts it; a verified change is counted only after a different "
+            "public exit IP is confirmed. Changing the interval reschedules the next rotation."
+        )
+        self._proxy_row.set_title("VPN browser routing" if via_vpn else "SOCKS5 proxy")
+        self._proxy_row.set_subtitle(
+            "RiseupVPN network namespace · VPN DNS · no Tor proxy flags · WebRTC "
+            "UDP stays inside the VPN tunnel · fail-closed; host routing is unchanged."
+            if via_vpn else
+            "127.0.0.1:9050 · remote DNS resolved through Tor · QUIC, background "
+            "networking and non-proxied UDP disabled · WebRTC restricted to the proxy."
+        )
+        self._sessions_row.set_subtitle(
+            "Switching RiseupVPN gateway or stopping protection closes the worker's "
+            "Chrome session. Relaunch Chrome after connecting; no direct fallback is used."
+            if via_vpn else
+            "Stopping protection does not close the isolated Chrome window. Pages already "
+            "open may keep old sockets or fail until Chrome is restarted for a fresh circuit."
+        )
+        self._network_storage_row.set_title(
+            "RiseupVPN (isolated namespace)" if via_vpn else "Tor (user mode)"
+        )
+        self._network_storage_row.set_subtitle(
+            f"Private provider configuration: {self.paths.vpn_dir}; "
+            "OpenVPN and Chrome run without changing host routes or DNS."
+            if via_vpn else
+            "SOCKS 127.0.0.1:9050 · Control 127.0.0.1:9051 · cookie authentication"
+        )
+        self._notifications_row.set_subtitle(
+            "Notify when RiseupVPN fails or when protection starts in the background."
+            if via_vpn else
+            "Notify when Tor fails or when protection starts in the background."
+        )
+        self._background_row.set_subtitle(
+            "When protection is active, closing the window hides it and rotation continues. "
+            "Reopen from the app menu or dock; quit from the menu to stop RiseupVPN."
+            if via_vpn else
+            "When protection is active, closing the window hides it and rotation continues. "
+            "Reopen from the app menu or dock; quit from the menu to stop Tor."
+        )
 
     # ------------------------------------------------------------------ rotation
     def _cancel_spin_debounce(self) -> None:

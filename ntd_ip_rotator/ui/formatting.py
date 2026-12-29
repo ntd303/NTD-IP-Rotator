@@ -24,6 +24,18 @@ TRIGGER_LABELS = {
 LEVEL_LABELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
+def provider_disclosure_text() -> str:
+    return (
+        "RiseupVPN carries this browser's traffic and sees your connecting IP. "
+        "It is not Tor and provides no onion routing. Provider configuration and "
+        "an anonymous credential are fetched through app-owned Tor. Chrome runs "
+        "inside an isolated VPN network namespace, fail-closed, with no automatic "
+        "fallback to Tor or direct routing. Tor remains the default; RiseupVPN "
+        "requires explicit opt-in. Gateway switches interrupt existing connections "
+        "and calls; uninterrupted video and live OmeTV quality are not verified."
+    )
+
+
 # --------------------------------------------------------------------- intervals
 def format_interval_short(seconds: int) -> str:
     """Compact human label for an interval: 30s, 1m, 2m 30s, 1h 5m."""
@@ -168,7 +180,11 @@ class StateView:
     recovery_message: str
 
 
-def _verified_for(current: IpInfo) -> tuple[str, str]:
+def _verified_for(current: IpInfo, backend: str = "tor") -> tuple[str, str]:
+    if backend == "vpn":
+        if current.is_tor is False:
+            return "RiseupVPN verified", "ok"
+        return "VPN check unavailable", "warn"
     if current.is_tor is True:
         return "Tor verified", "ok"
     if current.is_tor is False:
@@ -186,6 +202,8 @@ def build_state_view(snapshot: dict[str, Any]) -> StateView:
     bootstrap = snapshot.get("bootstrap") if isinstance(snapshot.get("bootstrap"), dict) else {}
     chrome = snapshot.get("chrome") if isinstance(snapshot.get("chrome"), dict) else {}
     interval = int(snapshot.get("interval_seconds") or 30)
+    via_vpn = snapshot.get("backend") == "vpn"
+    provider = "RiseupVPN" if via_vpn else "Tor"
 
     chrome_available = bool(chrome.get("available"))
     chrome_running = bool(chrome.get("running"))
@@ -196,17 +214,17 @@ def build_state_view(snapshot: dict[str, Any]) -> StateView:
     if not chrome_available:
         chrome_tooltip = "Google Chrome or Chromium was not found on this system."
     elif not connected:
-        chrome_tooltip = "Start protection first — Chrome never opens without Tor."
+        chrome_tooltip = f"Start protection first — Chrome never opens without {provider}."
     elif chrome_busy:
-        chrome_tooltip = f"Launching {chrome_name} in the isolated Tor profile…"
+        chrome_tooltip = f"Launching {chrome_name} in the isolated {provider} profile…"
     elif chrome_running:
         chrome_tooltip = (
-            f"{chrome_name} is already open in the isolated Tor profile. "
+            f"{chrome_name} is already open in the isolated {provider} profile. "
             "Click to bring it forward (Ctrl+L)."
         )
     else:
         chrome_tooltip = (
-            f"Open {chrome_name} in an isolated profile routed through Tor (Ctrl+L)."
+            f"Open {chrome_name} in an isolated profile routed through {provider} (Ctrl+L)."
         )
     chrome_sensitive = connected and chrome_available and not chrome_busy
     chrome_label = "Launching…" if chrome_busy else "Launch Chrome"
@@ -218,7 +236,7 @@ def build_state_view(snapshot: dict[str, Any]) -> StateView:
         pill_pulse=False,
         ip_text="Not connected",
         ip_kind="placeholder",
-        location_text="Start protection to route your exit through Tor.",
+        location_text=f"Start protection to route your exit through {provider}.",
         flag="",
         verified_text="",
         verified_tone="off",
@@ -247,12 +265,12 @@ def build_state_view(snapshot: dict[str, Any]) -> StateView:
         return StateView(**merged)
 
     if state == "connected" and current is not None:
-        verified_text, verified_tone = _verified_for(current)
+        verified_text, verified_tone = _verified_for(current, "vpn" if via_vpn else "tor")
         source = f"Source: {current.source}" if current.source else ""
-        confirmed = current.is_tor is True
+        confirmed = current.is_tor is (False if via_vpn else True)
         return view(
             tone="active" if confirmed else "warn",
-            pill_text="Protected through Tor" if confirmed else "Connected — not verified",
+            pill_text=f"Protected through {provider}" if confirmed else "Connected — not verified",
             ip_text=current.ip,
             ip_kind="address",
             location_text=current.location_label,
@@ -273,15 +291,19 @@ def build_state_view(snapshot: dict[str, Any]) -> StateView:
     if state == "rotating" and current is not None:
         return view(
             tone="busy",
-            pill_text="Changing identity",
+            pill_text="Switching VPN gateway" if via_vpn else "Changing identity",
             pill_pulse=True,
             ip_text=current.ip,
             ip_kind="address",
             location_text=current.location_label,
             flag=current.flag_emoji,
-            verified_text="Rotating circuit",
+            verified_text="Switching gateway" if via_vpn else "Rotating circuit",
             verified_tone="off",
-            source_text="Requesting a fresh circuit and verifying the new exit…",
+            source_text=(
+                "Switching RiseupVPN gateway and verifying a different public exit…"
+                if via_vpn
+                else "Requesting a fresh circuit and verifying the new exit…"
+            ),
             primary_label="Stop Protection",
             primary_icon="media-playback-stop-symbolic",
             primary_action="stop",
@@ -295,14 +317,17 @@ def build_state_view(snapshot: dict[str, Any]) -> StateView:
     if state == "starting":
         progress = int(bootstrap.get("progress") or 0)
         progress = max(0, min(100, progress))
-        summary = str(bootstrap.get("summary") or "").strip() or "Starting Tor"
+        summary = str(bootstrap.get("summary") or "").strip() or f"Starting {provider}"
         return view(
             tone="starting",
-            pill_text=f"Connecting to Tor · {progress}%",
+            pill_text=f"Connecting to {provider} · {progress}%",
             pill_pulse=True,
             ip_text=summary,
             ip_kind="headline",
-            location_text="Bootstrapping a private circuit through the Tor network…",
+            location_text=(
+                "Connecting an isolated tunnel to RiseupVPN; no direct fallback…"
+                if via_vpn else "Bootstrapping a private circuit through the Tor network…"
+            ),
             primary_label="Cancel",
             primary_icon="media-playback-stop-symbolic",
             primary_action="stop",
@@ -322,7 +347,7 @@ def build_state_view(snapshot: dict[str, Any]) -> StateView:
             pill_pulse=True,
             ip_text="Stopping…",
             ip_kind="headline",
-            location_text="Closing the Tor connection and clearing the session exit IP.",
+            location_text=f"Closing the {provider} connection and clearing the session exit IP.",
             primary_label="Stopping…",
             primary_action="none",
             primary_style="disabled",
@@ -330,11 +355,11 @@ def build_state_view(snapshot: dict[str, Any]) -> StateView:
         )
 
     if state == "error":
-        message = error or "Tor is not connected."
+        message = error or f"{provider} is not connected."
         return view(
             tone="error",
             pill_text="Connection lost",
-            ip_text="Tor disconnected",
+            ip_text=f"{provider} disconnected",
             ip_kind="headline",
             location_text=message,
             primary_label="Retry Connection",
@@ -362,19 +387,22 @@ def history_row_kind(entry: HistoryEntry) -> str:
     return "changed" if entry.changed else "unchanged"
 
 
-def chrome_summary(chrome: dict[str, Any]) -> tuple[str, str, str]:
+def chrome_summary(chrome: dict[str, Any], backend: str = "tor") -> tuple[str, str, str]:
     """Return (headline, detail, tone) describing the browser integration."""
     available = bool(chrome.get("available"))
     name = str(chrome.get("name") or "Google Chrome")
     version = str(chrome.get("version") or "")
+    provider = "RiseupVPN" if backend == "vpn" else "Tor"
     if not available:
         return (
             "Chrome not found",
-            "Install Google Chrome or Chromium to launch an isolated browser through Tor.",
+            f"Install Google Chrome or Chromium to launch an isolated browser through {provider}.",
             "error",
         )
     headline = f"{name} {version}".strip()
     detail = "Isolated profile · SOCKS5 127.0.0.1:9050 · DNS through Tor"
+    if backend == "vpn":
+        detail = "Isolated RiseupVPN namespace · VPN DNS · fail-closed · no Tor proxy"
     return headline, detail, "ok"
 
 
@@ -387,24 +415,38 @@ def chrome_running_text(chrome: dict[str, Any]) -> tuple[str, str]:
 
 
 def leak_summary(
-    leak: dict[str, Any] | None, running: bool
+    leak: dict[str, Any] | None, running: bool, backend: str = "tor"
 ) -> tuple[str, str, str]:
     """Return (headline, detail, tone) for the last Chrome leak check."""
     if running:
         return (
             "Running leak check…",
-            "Headless Chrome is probing its exit, DNS and WebRTC behavior through Tor.",
+            "Headless Chrome is probing its exit, DNS and WebRTC behavior through "
+            + ("RiseupVPN." if backend == "vpn" else "Tor."),
             "info",
         )
     if not isinstance(leak, dict):
         return (
             "Not checked yet",
-            "Verify that Chrome exits through Tor and does not expose DNS or WebRTC.",
+            (
+                "Verify that Chrome exits through RiseupVPN with VPN DNS and no "
+                "WebRTC address outside the tunnel."
+                if backend == "vpn" else
+                "Verify that Chrome exits through Tor and does not expose DNS or WebRTC."
+            ),
             "muted",
         )
     chrome_ip = str(leak.get("chrome_ip") or "unknown")
     exit_matches = leak.get("exit_matches_tor")
     if leak.get("passed"):
+        if backend == "vpn":
+            if exit_matches is not True or leak.get("is_tor") is not False:
+                return "Issues found", "Chrome exit does not match the verified RiseupVPN exit.", "warn"
+            return (
+                "No leaks detected",
+                f"Chrome exit {chrome_ip} · matches the app's RiseupVPN exit",
+                "ok",
+            )
         if exit_matches is False:
             detail = (
                 f"Chrome exit {chrome_ip} · separate verified Tor circuit "
@@ -452,11 +494,16 @@ def next_rotation_display(snapshot: dict[str, Any], now: float | None = None) ->
         if target is None:
             return "—", "Scheduled after the next update"
         remaining = max(0.0, float(target) - current_now)
-        return format_countdown(remaining), "Automatic NEWNYM"
+        caption = (
+            "Automatic VPN gateway switch"
+            if snapshot.get("backend") == "vpn" else "Automatic NEWNYM"
+        )
+        return format_countdown(remaining), caption
     if state == "rotating":
         return "Now", "Verifying the new exit"
     if state == "starting":
-        return "—", "Waiting for Tor to connect"
+        provider = "RiseupVPN" if snapshot.get("backend") == "vpn" else "Tor"
+        return "—", f"Waiting for {provider} to connect"
     if state == "stopping":
         return "—", "Shutting down"
     if state == "error":
@@ -475,7 +522,14 @@ def previous_summary(previous: IpInfo | None, last_rotation_at: float | None) ->
     return previous.ip, detail
 
 
-def counters_summary(identity_requests: int, successful_changes: int) -> str:
+def counters_summary(
+    identity_requests: int, successful_changes: int, backend: str = "tor"
+) -> str:
+    if backend == "vpn":
+        return (
+            f"{identity_requests} identity requests / VPN gateway switches accepted and "
+            f"{successful_changes} verified exit-IP changes recorded (all backends)."
+        )
     return (
         f"{identity_requests} identity requests accepted and "
         f"{successful_changes} verified exit-IP changes recorded."

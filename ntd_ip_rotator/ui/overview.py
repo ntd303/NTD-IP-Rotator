@@ -349,13 +349,11 @@ class OverviewPage(Gtk.Box):
         self._recovery_message = _label("", "muted", wrap=True)
         self._recovery_message.set_hexpand(True)
         text_box.append(self._recovery_message)
-        text_box.append(
-            _label(
-                "Retry above, or run diagnostics if Tor cannot reconnect.",
-                "small-note",
-                wrap=True,
-            )
+        self._recovery_hint = _label(
+            "Retry above, or run diagnostics if Tor cannot reconnect.",
+            "small-note", wrap=True,
         )
+        text_box.append(self._recovery_hint)
         card.append(text_box)
 
         diag_btn = Gtk.Button(label="Run Diagnostics")
@@ -426,14 +424,12 @@ class OverviewPage(Gtk.Box):
         self._counters_note = _label("", "small-note", wrap=True)
         self._counters_note.set_hexpand(True)
         card.append(self._counters_note)
-        card.append(
-            _label(
-                "NEWNYM is rate-limited by Tor: an identity request is counted immediately, "
-                "while a verified change is counted only after a different exit IP is confirmed.",
-                "small-note",
-                wrap=True,
-            )
+        self._request_explanation = _label(
+            "NEWNYM is rate-limited by Tor: an identity request is counted immediately, "
+            "while a verified change is counted only after a different exit IP is confirmed.",
+            "small-note", wrap=True,
         )
+        card.append(self._request_explanation)
         return card
 
     def _build_chrome_card(self) -> Gtk.Widget:
@@ -527,15 +523,15 @@ class OverviewPage(Gtk.Box):
         icon = _icon("security-high-symbolic", 15, "icon-muted")
         icon.set_valign(Gtk.Align.START)
         icon.set_margin_top(1)
-        text = _label(
+        self._footer_text = _label(
             "Traffic stays on this device. Tor runs in user mode and listens only on "
             "127.0.0.1; your system proxy, /etc/tor/torrc and normal Chrome profile are never modified.",
             "small-note",
             wrap=True,
         )
-        text.set_hexpand(True)
+        self._footer_text.set_hexpand(True)
         footer.append(icon)
-        footer.append(text)
+        footer.append(self._footer_text)
         return footer
 
     # ------------------------------------------------------------------ actions
@@ -656,6 +652,35 @@ class OverviewPage(Gtk.Box):
         view = build_state_view(snapshot)
         self._view = view
         now = float(snapshot.get("now") or time.time())
+        backend = snapshot.get("backend", "tor")
+        via_vpn = backend == "vpn"
+        self._primary_btn.set_tooltip_text(
+            "Start RiseupVPN and verify your exit IP"
+            if via_vpn else "Start Tor and verify your exit IP"
+        )
+        self._requests_caption.set_text(
+            "Accepted identity requests / VPN gateway switches"
+            if via_vpn else "NEWNYM requests accepted by Tor"
+        )
+        self._recovery_hint.set_text(
+            "Retry above, or run diagnostics if RiseupVPN cannot reconnect."
+            if via_vpn else "Retry above, or run diagnostics if Tor cannot reconnect."
+        )
+        self._request_explanation.set_text(
+            "RiseupVPN gateways may share an exit. Only a different verified exit IP "
+            "counts as a change. Switching gateway interrupts calls and closes the VPN browser."
+            if via_vpn else
+            "NEWNYM is rate-limited by Tor: an identity request is counted immediately, "
+            "while a verified change is counted only after a different exit IP is confirmed."
+        )
+        self._footer_text.set_text(
+            "RiseupVPN carries this browser's traffic and sees your connecting IP. "
+            "It is not Tor. Chrome is isolated and fail-closed, with no automatic fallback. "
+            "Host routes, DNS and your normal Chrome profile are unchanged."
+            if via_vpn else
+            "Traffic stays on this device. Tor runs in user mode and listens only on "
+            "127.0.0.1; your system proxy, /etc/tor/torrc and normal Chrome profile are never modified."
+        )
 
         # Status pill.
         set_classes(self._pill, {"status-pill", f"tone-{view.tone}"}, PILL_CLASSES)
@@ -715,11 +740,15 @@ class OverviewPage(Gtk.Box):
         self._rotate_label.set_text("Changing…" if state == "rotating" else "Change IP Now")
         if view.rotate_sensitive:
             self._rotate_btn.set_tooltip_text(
+                "Switch RiseupVPN gateway and verify a different exit IP (Ctrl+R); "
+                "interrupts active calls and closes the VPN browser"
+                if via_vpn else
                 "Ask Tor for a fresh circuit and verify the new exit IP (Ctrl+R)"
             )
         elif state == "connected":
             self._rotate_btn.set_tooltip_text(
-                "A rotation is already in progress or Tor is still cooling down."
+                "A RiseupVPN gateway switch is already in progress."
+                if via_vpn else "A rotation is already in progress or Tor is still cooling down."
             )
         else:
             self._rotate_btn.set_tooltip_text("Start protection before changing the exit IP.")
@@ -760,6 +789,7 @@ class OverviewPage(Gtk.Box):
             counters_summary(
                 int(snapshot.get("identity_requests") or 0),
                 int(snapshot.get("successful_changes") or 0),
+                backend=backend,
             )
         )
 
@@ -787,7 +817,8 @@ class OverviewPage(Gtk.Box):
     # ------------------------------------------------------------------ chrome/leak
     def _apply_chrome(self, snapshot: dict[str, Any], state: str) -> None:
         chrome = snapshot.get("chrome") if isinstance(snapshot.get("chrome"), dict) else {}
-        headline, detail, tone = chrome_summary(chrome)
+        backend = snapshot.get("backend", "tor")
+        headline, detail, tone = chrome_summary(chrome, backend=backend)
         self._chrome_headline.set_text(headline)
         self._chrome_detail.set_text(detail)
         icon_tone = "icon-error" if tone == "error" else "icon-info"
@@ -803,7 +834,7 @@ class OverviewPage(Gtk.Box):
 
         leak = snapshot.get("leak_check") if isinstance(snapshot.get("leak_check"), dict) else None
         checking = bool(snapshot.get("leak_check_running"))
-        leak_headline, leak_detail, leak_tone = leak_summary(leak, checking)
+        leak_headline, leak_detail, leak_tone = leak_summary(leak, checking, backend=backend)
         self._leak_headline.set_text(leak_headline)
         self._leak_detail.set_text(leak_detail)
         icon_map = {
@@ -830,8 +861,14 @@ class OverviewPage(Gtk.Box):
             self._leak_btn.set_tooltip_text("Start protection before running a leak check.")
         else:
             self._leak_btn.set_tooltip_text(
+                "Launch a temporary headless browser through RiseupVPN and check exit, DNS and WebRTC"
+                if backend == "vpn" else
                 "Launch a temporary headless browser through Tor and check exit, DNS and WebRTC"
             )
+        self._diag_btn.set_tooltip_text(
+            "Inspect RiseupVPN, namespace isolation and Chrome"
+            if backend == "vpn" else "Inspect Tor, ports, control connection and Chrome"
+        )
         diag_running = bool(snapshot.get("diagnostics_running"))
         self._diag_btn.set_sensitive(not diag_running)
         self._diag_btn_label.set_text("Running…" if diag_running else "Diagnostics")
@@ -850,7 +887,7 @@ class OverviewPage(Gtk.Box):
                 "countdown", fraction, format_countdown(remaining), "Until next change", view.tone
             )
             self._next_value.set_text(format_countdown(remaining))
-            self._next_caption.set_text("Automatic NEWNYM")
+            self._next_caption.set_text(next_rotation_display(snapshot, now)[1])
         elif state == "rotating" and snapshot.get("current") is not None:
             self._ring.set_ring("spin", 1.0, "Now", "Changing exit", "busy")
         elif state == "starting":
@@ -886,7 +923,10 @@ class OverviewPage(Gtk.Box):
         elif state == "stopping":
             text = "Rotation schedule paused"
         elif state == "error":
-            text = "Rotation paused until Tor reconnects"
+            text = (
+                "Rotation paused until RiseupVPN reconnects"
+                if snapshot.get("backend") == "vpn" else "Rotation paused until Tor reconnects"
+            )
         else:
             text = f"{format_interval_short(interval)} between automatic changes"
         self._interval_hint.set_text(text)
@@ -929,7 +969,7 @@ class OverviewPage(Gtk.Box):
                 view.tone,
             )
             self._next_value.set_text(format_countdown(remaining))
-            self._next_caption.set_text("Automatic NEWNYM")
+            self._next_caption.set_text(next_rotation_display(snap, current_now)[1])
             self._update_interval_hint("connected", interval, snap, current_now)
 
     # ------------------------------------------------------------------ diagnostics

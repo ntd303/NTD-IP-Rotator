@@ -298,6 +298,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.snapshot = snapshot
         self.overview.apply_snapshot(snapshot)
         self.history.apply_snapshot(snapshot)
+        if self._settings_dialog is not None:
+            self._settings_dialog.apply_snapshot(snapshot)
 
         state = str(snapshot.get("state") or "stopped")
         pill = {

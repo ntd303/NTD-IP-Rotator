@@ -420,3 +420,113 @@ def test_log_line_formatting():
     plain = format_log_plain(created, "WARNING", "ntd", "Careful")
     assert plain == "21:58:36  WARNING  ntd: Careful"
     assert format_clock(None) == "—"
+
+
+def test_vpn_connected_view_never_claims_tor_verification():
+    view = build_state_view(snapshot(
+        backend="vpn", state="connected",
+        current=ip(is_tor=False, source="RiseupVPN tunnel exit · ipwho.is"),
+    ))
+    assert view.tone == "active"
+    assert view.pill_text == "Protected through RiseupVPN"
+    assert view.verified_text == "RiseupVPN verified"
+    assert view.verified_tone == "ok"
+    assert view.chrome_sensitive is True
+    assert "RiseupVPN" in view.chrome_tooltip
+    assert "through Tor" not in view.chrome_tooltip
+
+
+@pytest.mark.parametrize("verified", [True, None])
+def test_vpn_view_does_not_treat_tor_result_as_vpn_verified(verified):
+    view = build_state_view(snapshot(
+        backend="vpn", state="connected", current=ip(is_tor=verified),
+    ))
+    assert view.tone == "warn"
+    assert view.verified_tone == "warn"
+    assert view.pill_text == "Connected — not verified"
+
+
+@pytest.mark.parametrize(
+    ("state", "headline"),
+    [
+        ("stopped", "Not connected"),
+        ("starting", "Starting RiseupVPN"),
+        ("stopping", "Stopping…"),
+        ("error", "RiseupVPN disconnected"),
+    ],
+)
+def test_vpn_lifecycle_view_uses_provider_not_tor(state, headline):
+    view = build_state_view(snapshot(backend="vpn", state=state))
+    assert view.ip_text == headline
+    assert "RiseupVPN" in view.location_text
+    assert "Tor network" not in view.location_text
+    assert "RiseupVPN" in view.chrome_tooltip
+    if state == "starting":
+        assert view.pill_text == "Connecting to RiseupVPN · 0%"
+    if state == "error":
+        assert view.recovery_visible is True
+
+
+def test_vpn_rotation_view_describes_gateway_switch_not_circuit():
+    view = build_state_view(snapshot(
+        backend="vpn", state="rotating", current=ip(is_tor=False),
+    ))
+    assert view.pill_text == "Switching VPN gateway"
+    assert "gateway" in view.verified_text.lower()
+    assert "RiseupVPN" in view.source_text
+    assert "circuit" not in view.source_text
+    assert view.rotate_sensitive is False
+    assert view.chrome_sensitive is False
+
+
+def test_vpn_chrome_and_leak_summaries_describe_namespace():
+    for available in (True, False):
+        _, detail, _ = chrome_summary({"available": available}, backend="vpn")
+        assert "RiseupVPN" in detail
+        assert "9050" not in detail
+    for running in (True, False):
+        _, detail, _ = leak_summary(None, running, backend="vpn")
+        assert "RiseupVPN" in detail
+        assert "through Tor" not in detail
+    headline, detail, tone = leak_summary(
+        {"passed": True, "chrome_ip": "51.159.197.108",
+         "is_tor": False, "exit_matches_tor": True},
+        False, backend="vpn",
+    )
+    assert headline == "No leaks detected"
+    assert "51.159.197.108" in detail
+    assert "RiseupVPN" in detail
+    assert tone == "ok"
+
+
+def test_vpn_leak_summary_does_not_accept_mismatched_exit_as_tor_circuit():
+    headline, detail, tone = leak_summary(
+        {"passed": True, "chrome_ip": "51.159.197.108",
+         "is_tor": False, "exit_matches_tor": False},
+        False, backend="vpn",
+    )
+    assert tone == "warn"
+    assert headline != "No leaks detected"
+    assert "Tor circuit" not in detail
+
+
+def test_vpn_rotation_caption_names_gateway_switch():
+    assert next_rotation_display(
+        snapshot(backend="vpn", state="connected", next_rotation_at=1029.2),
+        now=1000.0,
+    ) == ("0:30", "Automatic VPN gateway switch")
+    assert "RiseupVPN" in next_rotation_display(
+        snapshot(backend="vpn", state="starting"), now=1000.0,
+    )[1]
+
+
+def test_provider_disclosure_explains_opt_in_and_provider_visibility():
+    from ntd_ip_rotator.ui.formatting import provider_disclosure_text
+
+    disclosure = provider_disclosure_text()
+    for fact in (
+        "RiseupVPN", "connecting IP", "not Tor", "no onion routing",
+        "app-owned Tor", "namespace", "fail-closed", "no automatic fallback",
+        "Tor remains the default",
+    ):
+        assert fact in disclosure
